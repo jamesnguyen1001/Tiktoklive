@@ -31,7 +31,14 @@ from core.manager_core import (
     uninstall_hook_from_preload,
 )
 from core.monitor_service import LogWatcher, send_telegram_alert
-from core.updater import check_for_update, download_and_apply_update, read_local_version
+from core.updater import (
+    bump_patch_version,
+    check_for_update,
+    download_and_apply_update,
+    is_git_repo_dir,
+    publish_update_to_github,
+    read_local_version,
+)
 from core.video_library import get_library_summary, pick_next_video
 
 BASE_DIR = Path(__file__).resolve().parent
@@ -100,7 +107,7 @@ class TikTokAutoRestartApp:
         style.configure("TFrame", background="#12141c")
         style.configure("Card.TFrame", background="#1b1e2b")
         style.configure("TLabel", background="#1b1e2b", foreground="#e8eaf0", font=("Segoe UI", 10))
-        style.configure("Header.TLabel", background="#12141c", foreground="#00f2ea", font=("Segoe UI", 14, "bold"))
+        style.configure("Header.TLabel", background="#12141c", foreground="#00f2ea", font=("Segoe UI", 12, "bold"))
         style.configure("Section.TLabel", background="#1b1e2b", foreground="#00f2ea", font=("Segoe UI", 10, "bold"))
         style.configure("TNotebook", background="#12141c", borderwidth=0)
         style.configure(
@@ -121,7 +128,7 @@ class TikTokAutoRestartApp:
         header_frame.pack(fill=tk.X, padx=16, pady=(12, 6))
         ttk.Label(
             header_frame,
-            text="⚡ TOOL TỰ ĐỘNG TẮT & PHÁT LẠI TIKTOK LIVE STUDIO",
+            text="⚡ TOOL AUTO-RESTART TIKTOK LIVE STUDIO",
             style="Header.TLabel",
         ).pack(side=tk.LEFT)
         self.btn_update = tk.Button(
@@ -139,6 +146,24 @@ class TikTokAutoRestartApp:
             font=("Segoe UI", 9, "bold"),
         )
         self.btn_update.pack(side=tk.RIGHT)
+
+        self.btn_publish_update = None
+        if is_git_repo_dir(BASE_DIR):
+            self.btn_publish_update = tk.Button(
+                header_frame,
+                text="🚀 Đẩy bản mới lên GitHub",
+                command=self._on_publish_update_click,
+                bg="#7c4dff",
+                fg="#ffffff",
+                activebackground="#651fff",
+                activeforeground="#ffffff",
+                relief=tk.FLAT,
+                padx=10,
+                pady=4,
+                cursor="hand2",
+                font=("Segoe UI", 9, "bold"),
+            )
+            self.btn_publish_update.pack(side=tk.RIGHT, padx=(0, 8))
 
         # 1. Path & Hook Installation Card
         card_hook = ttk.Frame(self.root, style="Card.TFrame", padding=12)
@@ -1292,6 +1317,184 @@ class TikTokAutoRestartApp:
             self.root.destroy()
         except Exception:
             os._exit(0)
+
+    def _on_publish_update_click(self):
+        if self._update_busy:
+            return
+        if not is_git_repo_dir(BASE_DIR):
+            messagebox.showwarning("Không hỗ trợ", "Chức năng này chỉ dành cho máy chủ phát triển có kho Git.")
+            return
+
+        self.local_version_info = read_local_version(BASE_DIR)
+        cur_ver = self.local_version_info.get("version", "2.3.0")
+        repo = self.local_version_info.get("github_repo", "")
+        branch = self.local_version_info.get("branch", "main")
+        suggested_ver = bump_patch_version(cur_ver)
+
+        dlg = tk.Toplevel(self.root)
+        dlg.title("🚀 Đẩy Bản Cập Nhật Mới Lên GitHub")
+        dlg.geometry("520x350")
+        dlg.resizable(False, False)
+        dlg.configure(bg="#1b1e2b")
+        dlg.transient(self.root)
+        dlg.grab_set()
+
+        tk.Label(
+            dlg,
+            text="🚀 ĐẨY BẢN CẬP NHẬT MỚI LÊN GITHUB",
+            bg="#1b1e2b",
+            fg="#00f2ea",
+            font=("Segoe UI", 11, "bold"),
+        ).pack(anchor=tk.W, padx=16, pady=(14, 4))
+
+        tk.Label(
+            dlg,
+            text=f"Kho GitHub: {repo or '(Chưa cấu hình)'} (nhánh: {branch})  |  Bản hiện tại: v{cur_ver}",
+            bg="#1b1e2b",
+            fg="#9ea4b8",
+            font=("Segoe UI", 9),
+        ).pack(anchor=tk.W, padx=16, pady=(0, 10))
+
+        ver_row = tk.Frame(dlg, bg="#1b1e2b")
+        ver_row.pack(fill=tk.X, padx=16, pady=(0, 8))
+        tk.Label(
+            ver_row,
+            text="Phiên bản mới (X.Y.Z):",
+            bg="#1b1e2b",
+            fg="#e8eaf0",
+            font=("Segoe UI", 9, "bold"),
+        ).pack(side=tk.LEFT)
+        var_new_ver = tk.StringVar(value=suggested_ver)
+        tk.Entry(
+            ver_row,
+            textvariable=var_new_ver,
+            width=14,
+            bg="#262a3b",
+            fg="#00e676",
+            insertbackground="#ffffff",
+            relief=tk.FLAT,
+            font=("Segoe UI", 10, "bold"),
+        ).pack(side=tk.LEFT, padx=(10, 0), ipady=3)
+
+        tk.Label(
+            dlg,
+            text="Nội dung thay đổi (Changelog hiển thị cho bạn bè khi cập nhật):",
+            bg="#1b1e2b",
+            fg="#e8eaf0",
+            font=("Segoe UI", 9, "bold"),
+        ).pack(anchor=tk.W, padx=16, pady=(4, 4))
+
+        txt_changelog = tk.Text(
+            dlg,
+            height=5,
+            bg="#262a3b",
+            fg="#ffffff",
+            insertbackground="#ffffff",
+            relief=tk.FLAT,
+            font=("Segoe UI", 9),
+            wrap=tk.WORD,
+        )
+        txt_changelog.pack(fill=tk.X, padx=16, pady=(0, 8))
+        txt_changelog.insert("1.0", f"v{suggested_ver}: Cập nhật tính năng & sửa lỗi mới nhất.")
+
+        var_rebuild_zip = tk.BooleanVar(value=True)
+        tk.Checkbutton(
+            dlg,
+            text="Tự động đóng gói lại file ZIP mới trong thư mục dist\\",
+            variable=var_rebuild_zip,
+            bg="#1b1e2b",
+            fg="#e8eaf0",
+            selectcolor="#262a3b",
+            activebackground="#1b1e2b",
+            activeforeground="#ffffff",
+            font=("Segoe UI", 9),
+        ).pack(anchor=tk.W, padx=16, pady=(0, 8))
+
+        lbl_status = tk.Label(
+            dlg,
+            text="Sau khi đẩy thành công, máy bạn bè chỉ cần bấm Update là tự tải bản mới!",
+            bg="#1b1e2b",
+            fg="#9ea4b8",
+            font=("Segoe UI", 8),
+        )
+        lbl_status.pack(anchor=tk.W, padx=16, pady=(0, 10))
+
+        btn_row = tk.Frame(dlg, bg="#1b1e2b")
+        btn_row.pack(fill=tk.X, padx=16, pady=(0, 12))
+
+        def _start_publish():
+            new_v = var_new_ver.get().strip()
+            notes = txt_changelog.get("1.0", tk.END).strip()
+            rebuild = bool(var_rebuild_zip.get())
+            self._update_busy = True
+            btn_go.configure(text="⏳ Đang commit & đẩy lên GitHub...", state=tk.DISABLED)
+            btn_cancel.configure(state=tk.DISABLED)
+            lbl_status.configure(text="Đang thực hiện git add / commit / push origin...", fg="#ffb800")
+
+            def _worker():
+                res = publish_update_to_github(BASE_DIR, new_v, notes, rebuild_zip=rebuild)
+
+                def _done():
+                    self._update_busy = False
+                    if not res.get("success"):
+                        btn_go.configure(text="🚀 Xác nhận Đẩy lên GitHub", state=tk.NORMAL)
+                        btn_cancel.configure(state=tk.NORMAL)
+                        lbl_status.configure(text="Đẩy bản mới thất bại. Xem chi tiết thông báo lỗi.", fg="#ff3b5c")
+                        messagebox.showerror("Đẩy Update thất bại", res.get("error") or "Không thể đẩy lên GitHub.", parent=dlg)
+                        return
+
+                    nv = res.get("new_version", new_v)
+                    self.local_version_info = read_local_version(BASE_DIR)
+                    self._latest_update_info = None
+                    self.root.title(f"TikTok LIVE Studio - Auto Restart, Kho Video & Tương Tác Chat (v{nv} Multi-VM)")
+                    self._reset_update_button()
+                    append_event_log(
+                        self.ipc_dir,
+                        "PUBLISH_UPDATE",
+                        f"Đã đẩy bản mới v{nv} lên GitHub ({res.get('commit_hash', '')}).",
+                    )
+                    zip_note = f"\nFile ZIP mới: {res.get('zip_path')}" if res.get("zip_path") else ""
+                    dlg.destroy()
+                    messagebox.showinfo(
+                        "Đẩy bản mới thành công!",
+                        f"Đã đẩy phiên bản v{nv} (commit {res.get('commit_hash', '')}) lên GitHub thành công!{zip_note}\n\n"
+                        "Máy bạn bè mở Tool hoặc bấm nút '⬆️ Kiểm tra Update' sẽ tự nhận và cập nhật ngay!",
+                    )
+
+                try:
+                    self.root.after(0, _done)
+                except Exception:
+                    pass
+
+            threading.Thread(target=_worker, daemon=True).start()
+
+        btn_go = tk.Button(
+            btn_row,
+            text="🚀 Xác nhận Đẩy lên GitHub",
+            command=_start_publish,
+            bg="#00c853",
+            fg="#ffffff",
+            relief=tk.FLAT,
+            padx=14,
+            pady=6,
+            cursor="hand2",
+            font=("Segoe UI", 9, "bold"),
+        )
+        btn_go.pack(side=tk.RIGHT)
+
+        btn_cancel = tk.Button(
+            btn_row,
+            text="Hủy",
+            command=dlg.destroy,
+            bg="#3a3d4d",
+            fg="#ffffff",
+            relief=tk.FLAT,
+            padx=14,
+            pady=6,
+            cursor="hand2",
+            font=("Segoe UI", 9),
+        )
+        btn_cancel.pack(side=tk.RIGHT, padx=(0, 8))
 
     def _poll_loop(self):
         try:

@@ -13,6 +13,7 @@ import os
 import posixpath
 import re
 import shutil
+import subprocess
 import sys
 import urllib.error
 import urllib.request
@@ -60,6 +61,140 @@ def is_newer_version(remote_v: str, local_v: str) -> bool:
     r_parts.extend([0] * (max_len - len(r_parts)))
     l_parts.extend([0] * (max_len - len(l_parts)))
     return tuple(r_parts) > tuple(l_parts)
+
+
+def bump_patch_version(version: str) -> str:
+    """Increment the patch component of a SemVer string (e.g. '2.3.0' -> '2.3.1')."""
+    cleaned = str(version or "").strip()
+    if cleaned.lower().startswith("v"):
+        cleaned = cleaned[1:]
+    parts = [int(p) for p in re.findall(r"\d+", cleaned)]
+    if not parts:
+        return "1.0.1"
+    while len(parts) < 3:
+        parts.append(0)
+    return f"{parts[0]}.{parts[1]}.{parts[2] + 1}"
+
+
+def is_git_repo_dir(base_dir: Path) -> bool:
+    """Return True when base_dir is a developer Git working tree (has .git)."""
+    return (Path(base_dir) / ".git").exists()
+
+
+def _run_git(cwd: Path, args: list[str], timeout: int = 45) -> subprocess.CompletedProcess:
+    creationflags = getattr(subprocess, "CREATE_NO_WINDOW", 0) if os.name == "nt" else 0
+    return subprocess.run(
+        ["git", *args],
+        cwd=str(cwd),
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+        timeout=timeout,
+        creationflags=creationflags,
+    )
+
+
+def publish_update_to_github(
+    base_dir: Path,
+    new_version: str,
+    changelog: str = "",
+    rebuild_zip: bool = True,
+) -> dict[str, Any]:
+    """Bump version.json, commit all changes, push to GitHub, and optionally rebuild portable ZIP.
+
+    Intended strictly for the tool maintainer's Git workspace.
+    """
+    root = Path(base_dir).resolve()
+    if not is_git_repo_dir(root):
+        return {
+            "success": False,
+            "error": "Thư mục này không phải kho Git (.git). Chỉ máy chủ phát triển mới đẩy update lên GitHub được.",
+        }
+
+    local = read_local_version(root)
+    old_ver = local["version"]
+    branch = local.get("branch") or DEFAULT_BRANCH
+    repo = local.get("github_repo") or ""
+
+    clean_ver = str(new_version or "").strip()
+    if clean_ver.lower().startswith("v"):
+        clean_ver = clean_ver[1:]
+    if not re.match(r"^\d+\.\d+\.\d+$", clean_ver):
+        return {
+            "success": False,
+            "error": f"Số phiên bản '{new_version}' không hợp lệ. Hãy nhập theo dạng X.Y.Z (ví dụ: {bump_patch_version(old_ver)}).",
+        }
+    if not is_newer_version(clean_ver, old_ver):
+        return {
+            "success": False,
+            "error": f"Phiên bản mới (v{clean_ver}) phải lớn hơn phiên bản hiện tại (v{old_ver}) để máy bạn bè tự nhận Update.",
+        }
+
+    clean_changelog = str(changelog or "").strip() or f"Cập nhật phiên bản v{clean_ver}."
+    manifest_path = root / "version.json"
+    old_manifest_bytes = manifest_path.read_bytes() if manifest_path.exists() else None
+
+    new_manifest = {
+        "version": clean_ver,
+        "github_repo": repo,
+        "branch": branch,
+        "changelog": clean_changelog,
+    }
+    manifest_path.write_text(json.dumps(new_manifest, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+
+    try:
+        r_add = _run_git(root, ["add", "-A"], timeout=20)
+        if r_add.returncode != 0:
+            raise RuntimeError(f"git add thất bại: {(r_add.stderr or r_add.stdout).strip()}")
+
+        short_msg = clean_changelog.splitlines()[0][:80]
+        commit_msg = f"Release v{clean_ver}: {short_msg}"
+        r_commit = _run_git(root, ["commit", "-m", commit_msg], timeout=30)
+        if r_commit.returncode != 0:
+            raise RuntimeError(f"git commit thất bại: {(r_commit.stderr or r_commit.stdout).strip()}")
+    except Exception as exc:
+        if old_manifest_bytes is not None:
+            manifest_path.write_bytes(old_manifest_bytes)
+        return {"success": False, "error": str(exc)}
+
+    r_hash = _run_git(root, ["rev-parse", "--short", "HEAD"], timeout=10)
+    commit_hash = (r_hash.stdout or "").strip()
+
+    try:
+        r_push = _run_git(root, ["push", "origin", branch], timeout=60)
+        if r_push.returncode != 0:
+            detail = (r_push.stderr or r_push.stdout or "").strip()
+            return {
+                "success": False,
+                "committed_locally": True,
+                "commit_hash": commit_hash,
+                "error": f"Đã commit cục bộ ({commit_hash}) nhưng git push thất bại:\n{detail}",
+            }
+    except Exception as exc:
+        return {
+            "success": False,
+            "committed_locally": True,
+            "commit_hash": commit_hash,
+            "error": f"Lỗi khi đẩy lên GitHub (git push): {exc}",
+        }
+
+    zip_path = ""
+    if rebuild_zip:
+        pkg = build_portable_package(root, root / "dist")
+        if pkg.get("success"):
+            zip_path = str(pkg.get("zip_path") or "")
+
+    return {
+        "success": True,
+        "old_version": old_ver,
+        "new_version": clean_ver,
+        "branch": branch,
+        "github_repo": repo,
+        "commit_hash": commit_hash,
+        "zip_path": zip_path,
+        "error": "",
+    }
 
 
 def normalize_github_repo(raw: str) -> str:

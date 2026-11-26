@@ -1,5 +1,7 @@
 import io
 import json
+import re
+import subprocess
 import tempfile
 import unittest
 import zipfile
@@ -9,8 +11,11 @@ from core.updater import (
     apply_zip_update,
     build_github_urls,
     build_portable_package,
+    bump_patch_version,
+    is_git_repo_dir,
     is_newer_version,
     normalize_github_repo,
+    publish_update_to_github,
     read_local_version,
 )
 
@@ -86,7 +91,65 @@ class TestUpdaterAndPackager(unittest.TestCase):
     def test_read_local_version_on_project_root(self):
         project_root = Path(__file__).resolve().parent.parent
         info = read_local_version(project_root)
-        self.assertEqual(info["version"], "2.3.0")
+        self.assertRegex(info["version"], r"^\d+\.\d+\.\d+$")
+
+    def test_bump_patch_version_and_is_git_repo_dir(self):
+        self.assertEqual(bump_patch_version("2.3.0"), "2.3.1")
+        self.assertEqual(bump_patch_version("2.3.9"), "2.3.10")
+        self.assertEqual(bump_patch_version("v2.3"), "2.3.1")
+        self.assertEqual(bump_patch_version(""), "1.0.1")
+
+        project_root = Path(__file__).resolve().parent.parent
+        self.assertTrue(is_git_repo_dir(project_root))
+        with tempfile.TemporaryDirectory() as tmp:
+            self.assertFalse(is_git_repo_dir(Path(tmp)))
+
+    def test_publish_update_to_github_commits_pushes_to_remote_and_rebuilds_zip(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            remote_bare = tmp_path / "remote.git"
+            work = tmp_path / "work"
+            work.mkdir()
+
+            subprocess.run(["git", "init", "--bare", str(remote_bare)], check=True, capture_output=True)
+            subprocess.run(["git", "init", "-b", "main"], cwd=work, check=True, capture_output=True)
+            subprocess.run(["git", "config", "user.name", "TestBot"], cwd=work, check=True, capture_output=True)
+            subprocess.run(["git", "config", "user.email", "test@example.com"], cwd=work, check=True, capture_output=True)
+            subprocess.run(["git", "remote", "add", "origin", str(remote_bare)], cwd=work, check=True, capture_output=True)
+
+            (work / "core").mkdir()
+            (work / "hook").mkdir()
+            (work / "tiktok_auto_restart.py").write_text("# gui v2.3.0", encoding="utf-8")
+            (work / "core" / "manager_core.py").write_text("# core", encoding="utf-8")
+            (work / "hook" / "auto_restart_hook.js").write_text("// hook", encoding="utf-8")
+            (work / "version.json").write_text(
+                json.dumps({"version": "2.3.0", "github_repo": "u/r", "branch": "main", "changelog": "init"}),
+                encoding="utf-8",
+            )
+            subprocess.run(["git", "add", "."], cwd=work, check=True, capture_output=True)
+            subprocess.run(["git", "commit", "-m", "init"], cwd=work, check=True, capture_output=True)
+            subprocess.run(["git", "push", "-u", "origin", "main"], cwd=work, check=True, capture_output=True)
+
+            # Simulate user editing a file and clicking Publish Update -> v2.3.1
+            (work / "tiktok_auto_restart.py").write_text("# gui v2.3.1 new feature", encoding="utf-8")
+            res = publish_update_to_github(work, "2.3.1", "Them tinh nang moi", rebuild_zip=True)
+            self.assertTrue(res["success"], res)
+            self.assertEqual(res["new_version"], "2.3.1")
+            self.assertTrue(Path(res["zip_path"]).exists())
+
+            # Verify bare remote received the new commit with updated version.json
+            show_ver = subprocess.run(
+                ["git", "--git-dir", str(remote_bare), "show", "main:version.json"],
+                check=True,
+                capture_output=True,
+                text=True,
+            ).stdout
+            self.assertEqual(json.loads(show_ver)["version"], "2.3.1")
+            self.assertEqual(json.loads(show_ver)["changelog"], "Them tinh nang moi")
+
+            # Reject non-newer version
+            bad = publish_update_to_github(work, "2.3.1", "dup")
+            self.assertFalse(bad["success"])
 
     def test_smart_launcher_auto_installs_python_and_checks_tkinter(self):
         project_root = Path(__file__).resolve().parent.parent
@@ -110,7 +173,9 @@ class TestUpdaterAndPackager(unittest.TestCase):
         gui_src = (project_root / "tiktok_auto_restart.py").read_text(encoding="utf-8")
         self.assertIn("from core.updater import", gui_src)
         self.assertIn("self.btn_update", gui_src)
+        self.assertIn("self.btn_publish_update", gui_src)
         self.assertIn("def _on_check_update_click", gui_src)
+        self.assertIn("def _on_publish_update_click", gui_src)
         self.assertIn("def _restart_self_after_update", gui_src)
 
 
