@@ -337,15 +337,16 @@ class TestHookLogic(unittest.TestCase):
         const scenes = {
             scene_1: {
                 data: {
-                    cam1: { id: 'cam1', name: 'Camera', type: 'camera', payload: { visible: true } },
-                    vid1: { id: 'vid1', name: 'Video Nen', type: 'media', payload: { visible: false, file: 'D:\\a.mp4' } },
-                    vid2: { id: 'vid2', name: 'Video Chinh', type: 'media', payload: { visible: true, file: 'D:\\b.mp4' } }
+                    img1: { id: 'img1', name: 'Image', type: 'image', visible: true, payload: { file: 'C:\\overlay.png' } },
+                    cam1: { id: 'cam1', name: 'Camera', type: 'camera', visible: true, payload: { visible: true } },
+                    vid1: { id: 'vid1', name: 'Video Nen', type: 'media', visible: false, payload: { visible: false, file: 'D:\\a.mp4' } },
+                    vid2: { id: 'vid2', name: 'Video Chinh', type: 'media', visible: true, payload: { visible: true, file: 'D:\\b.mp4' } }
                 }
             }
         };
         const autoTarget = hook.findTargetMediaSource(scenes, 'scene_1', '');
         if (!autoTarget || autoTarget.id !== 'vid2') {
-            throw new Error('Expected visible media source vid2, got ' + JSON.stringify(autoTarget));
+            throw new Error('Expected visible media source vid2 (MUST ignore Image source with payload.file), got ' + JSON.stringify(autoTarget));
         }
         const namedTarget = hook.findTargetMediaSource(scenes, 'scene_1', 'video nen');
         if (!namedTarget || namedTarget.id !== 'vid1') {

@@ -849,12 +849,16 @@ function createCoreModule() {
     const entries = Object.entries(dataMap).map(([key, src]) =>
       Object.assign({ id: key }, src || {})
     );
-    const mediaCandidates = entries.filter(
-      (s) =>
-        s &&
-        ((s.payload && typeof s.payload.file === "string") ||
-          String(s.type || "").toLowerCase() === "media")
-    );
+    const mediaCandidates = entries.filter((s) => {
+      if (!s) return false;
+      const t = String(s.type || "").toLowerCase();
+      if (t === "media" || t === "video") return true;
+      if (t) return false; // Strictly ignore non-video sources such as 'image', 'camera', 'browser', 'text'
+      if (s.payload && typeof s.payload.file === "string") {
+        return /\.(mp4|mov|mkv|flv|webm|avi|m4v|ts)$/i.test(s.payload.file);
+      }
+      return false;
+    });
     if (mediaCandidates.length === 0) return null;
 
     const pref = String(preferredName || "").trim().toLowerCase();
@@ -865,7 +869,9 @@ function createCoreModule() {
       if (partial) return partial;
     }
 
-    const visible = mediaCandidates.find((s) => !s.payload || s.payload.visible !== false);
+    const visible = mediaCandidates.find(
+      (s) => s.visible !== false && (!s.payload || s.payload.visible !== false)
+    );
     return visible || mediaCandidates[0];
   }
 
