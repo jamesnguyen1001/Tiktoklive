@@ -258,6 +258,7 @@ function createCoreModule() {
       this.videoSwitchDelayMs = opts.videoSwitchDelayMs !== undefined ? Number(opts.videoSwitchDelayMs) : null;
       this.periodicVideoIntervalOverrideMs =
         opts.periodicVideoIntervalOverrideMs !== undefined ? Number(opts.periodicVideoIntervalOverrideMs) : null;
+      this.domGraceOverrideMs = opts.domGraceOverrideMs !== undefined ? Number(opts.domGraceOverrideMs) : null;
       this.onStateChange = opts.onStateChange || (() => {});
       this.onLogEvent = opts.onLogEvent || (() => {});
 
@@ -267,6 +268,7 @@ function createCoreModule() {
       this.restartTimestamps = [];
       this.consecutiveShortStreams = 0;
       this.liveStartedAt = 0;
+      this.domGraceUntilTs = 0;
       this.lastViolationReason = "";
       this.lastTriggerTs = 0;
       this.lastIgnoredPerceptionTs = 0;
@@ -367,6 +369,11 @@ function createCoreModule() {
           const prev = this.state;
           this.state = "LIVE";
           this.liveStartedAt = Date.now();
+          const graceMs =
+            this.domGraceOverrideMs !== null && Number.isFinite(this.domGraceOverrideMs)
+              ? Math.max(0, this.domGraceOverrideMs)
+              : Math.max(0, Number(this.config.dom_grace_sec !== undefined ? this.config.dom_grace_sec : 20)) * 1000;
+          this.domGraceUntilTs = this.liveStartedAt + graceMs;
           this.startRetryCount = 0;
           if (this._verifyStartTimer) {
             clearTimeout(this._verifyStartTimer);
@@ -409,8 +416,17 @@ function createCoreModule() {
       this._emitState();
     }
 
-    triggerRestriction(reason, isManualTest = false) {
+    triggerRestriction(reason, isManualTest = false, meta = null) {
       if (!this.config.enabled && !isManualTest) {
+        return false;
+      }
+      if (
+        !isManualTest &&
+        meta &&
+        meta.source === "dom" &&
+        this.domGraceUntilTs > 0 &&
+        Date.now() < this.domGraceUntilTs
+      ) {
         return false;
       }
       if (
@@ -1207,6 +1223,7 @@ if (typeof process !== "undefined" && process.versions && process.versions.elect
       const commandsPath = path.join(ipcDir, "commands.json");
       const eventsPath = path.join(ipcDir, "events.jsonl");
       const videoStatePath = path.join(ipcDir, "video_state.json");
+      const liveCommentsPath = path.join(ipcDir, "live_comments.json");
       const VIDEO_EXTS = new Set([".mp4", ".mkv", ".mov", ".webm", ".flv", ".avi", ".m4v"]);
 
       function pickNextVideoInPreload() {
@@ -1312,6 +1329,8 @@ if (typeof process !== "undefined" && process.versions && process.versions.elect
         if (!msg || msg.__source !== "TT_AUTO_RESTART_MAIN_WORLD") return;
         if (msg.type === "WRITE_STATE") {
           atomicWriteJsonSync(statePath, msg.payload);
+        } else if (msg.type === "WRITE_LIVE_COMMENTS") {
+          atomicWriteJsonSync(liveCommentsPath, msg.payload);
         } else if (msg.type === "APPEND_EVENT") {
           appendEventLogSync(msg.payload.eventType, msg.payload.message, msg.payload.extra);
           if (msg.payload && msg.payload.eventType === "HOOK_READY") {
@@ -2059,7 +2078,7 @@ if (typeof process !== "undefined" && process.versions && process.versions.elect
                     engine.triggerFatal(res.reason);
                     break;
                   } else if (res.category === 'RESTART') {
-                    engine.triggerRestriction(res.reason, false);
+                    engine.triggerRestriction(res.reason, false, { source: 'dom' });
                     break;
                   }
                 }
@@ -2079,12 +2098,143 @@ if (typeof process !== "undefined" && process.versions && process.versions.elect
               observer.observe(document.body, { childList: true, subtree: true });
             }
 
+            let lastHarvestCommentsSig = '';
+            let lastHarvestTs = 0;
+            async function harvestLiveCommentsIfNeeded() {
+              try {
+                const now = Date.now();
+                if (now - lastHarvestTs < 2500) return;
+                lastHarvestTs = now;
+                const svc = resolveStudioService();
+                if (!svc || !svc.chatStrategy || typeof svc.chatStrategy.getRollingOriginMessage !== 'function') {
+                  return;
+                }
+                const rawList = await svc.chatStrategy.getRollingOriginMessage();
+                if (!Array.isArray(rawList)) return;
+                const anchorSnap = svc.user && svc.user.anchorInfo && typeof svc.user.anchorInfo.getSnapshot === 'function'
+                  ? (svc.user.anchorInfo.getSnapshot() || {})
+                  : {};
+                const anchorUid = String(anchorSnap.id_str || anchorSnap.id || '');
+                const anchorDid = String(anchorSnap.display_id || anchorSnap.displayId || '');
+
+                const chatItems = [];
+                for (const m of rawList) {
+                  if (!m) continue;
+                  const mType = String(m.type || '');
+                  if (mType !== 'ChatMsg' && mType !== 'WebcastChatMessage') continue;
+                  const p = m.payload || {};
+                  const content = String(p.content || '').trim();
+                  if (!content) continue;
+                  const u = p.user || {};
+                  const uid = String(u.id || u.idStr || u.id_str || '');
+                  const did = String(u.displayId || u.display_id || '');
+                  const nick = String(u.nickname || did || '').trim();
+                  if (!nick) continue;
+                  const msgId = String((p.common && (p.common.msgId || p.common.msg_id)) || (uid + '_' + content.slice(0, 16)));
+                  chatItems.push({
+                    id: msgId,
+                    user_id: uid,
+                    display_id: did,
+                    nickname: nick,
+                    content: content,
+                    ts: now
+                  });
+                }
+                const recent = chatItems.slice(-35);
+                const sig = recent.length + '|' + (recent.length > 0 ? recent[recent.length - 1].id : '') + '|' + anchorUid;
+                if (sig === lastHarvestCommentsSig) return;
+                lastHarvestCommentsSig = sig;
+                postToPreload('WRITE_LIVE_COMMENTS', {
+                  anchor_user_id: anchorUid,
+                  anchor_display_id: anchorDid,
+                  updated_ts: now,
+                  comments: recent
+                });
+              } catch (_) {}
+            }
+
+            async function addOrUpdateMarqueeBrowserSource(marqueeUrl) {
+              try {
+                const url = String(marqueeUrl || '').trim();
+                if (!url) return false;
+                const svc = resolveStudioService();
+                if (!svc || !svc.source || typeof svc.source.addSource !== 'function') {
+                  postToPreload('APPEND_EVENT', {
+                    eventType: 'MARQUEE_SOURCE_ERROR',
+                    message: 'Không kết nối được service.source để tự thêm nguồn Chữ Chạy LIVE.',
+                    extra: {}
+                  });
+                  return false;
+                }
+                const sceneMap = svc.source.sceneSource && svc.source.sceneSource.getSnapshot ? svc.source.sceneSource.getSnapshot() : null;
+                const curScene = svc.source.currentScene && svc.source.currentScene.getSnapshot ? svc.source.currentScene.getSnapshot() : null;
+                const dataMap = sceneMap && curScene && sceneMap[curScene] && sceneMap[curScene].data ? sceneMap[curScene].data : {};
+                let existing = null;
+                for (const [k, s] of Object.entries(dataMap)) {
+                  if (s && String(s.type || '').toLowerCase() === 'browser' && String(s.name || '').toLowerCase() === 'live marquee') {
+                    existing = Object.assign({ id: k }, s);
+                    break;
+                  }
+                }
+                if (existing && typeof svc.source.updateSource === 'function') {
+                  const nextPayload = Object.assign({}, existing.payload || {}, {
+                    url: url,
+                    enableAudio: false
+                  });
+                  await svc.source.updateSource(existing.id, { payload: nextPayload });
+                  postToPreload('APPEND_EVENT', {
+                    eventType: 'MARQUEE_SOURCE_ADDED',
+                    message: 'Đã cập nhật nguồn Link "Live Marquee" trong Scene hiện tại: ' + url,
+                    extra: { url }
+                  });
+                  return true;
+                }
+                const addSpec = {
+                  type: 'browser',
+                  name: 'Live Marquee',
+                  track: 0,
+                  deactiveWhenNotShow: false,
+                  payload: {
+                    url: url,
+                    cx: 1080,
+                    cy: 90,
+                    enableAudio: false,
+                    enableCustomResolution: true
+                  }
+                };
+                const res = await svc.source.addSource(addSpec, { recordHistory: true });
+                if (res && res.result === false) {
+                  postToPreload('APPEND_EVENT', {
+                    eventType: 'MARQUEE_SOURCE_ERROR',
+                    message: 'TikTok LIVE Studio từ chối thêm nguồn Live Marquee: ' + (res.message || 'unknown'),
+                    extra: { url }
+                  });
+                  return false;
+                }
+                postToPreload('APPEND_EVENT', {
+                  eventType: 'MARQUEE_SOURCE_ADDED',
+                  message: 'Đã tự động thêm nguồn "Live Marquee" vào Scene! Bạn có thể kéo đặt ở mép trên/dưới màn hình.',
+                  extra: { url }
+                });
+                return true;
+              } catch (err) {
+                postToPreload('APPEND_EVENT', {
+                  eventType: 'MARQUEE_SOURCE_ERROR',
+                  message: 'Lỗi thêm nguồn Live Marquee: ' + (err && err.message ? err.message : String(err)),
+                  extra: {}
+                });
+                return false;
+              }
+            }
+
             // Periodic heartbeat & live status sync every 1.5s
             setInterval(() => {
               hookCollectEvent();
               const liveNow = checkIsCurrentlyLive();
               engine.syncLiveStatus(liveNow);
-              if (!liveNow && engine.state === 'IDLE') {
+              if (liveNow) {
+                harvestLiveCommentsIfNeeded();
+              } else if (engine.state === 'IDLE') {
                 if (engine.config.disable_allow_gifts_before_live) {
                   disableAllowGiftsIfNeeded(false);
                 }
@@ -2117,6 +2267,8 @@ if (typeof process !== "undefined" && process.versions && process.versions.elect
                   engine.triggerFatal(msg.payload.reason || 'Layer 3 Access Recall');
                 } else if (cmd === 'SEND_TEST_CHAT') {
                   chatEngine.sendManualTest(msg.payload.text || '');
+                } else if (cmd === 'ADD_MARQUEE_SOURCE' && msg.payload.url) {
+                  addOrUpdateMarqueeBrowserSource(msg.payload.url);
                 } else if (cmd === 'SWITCH_VIDEO' && msg.payload.video_path) {
                   switchMediaSourceVideo(
                     msg.payload.video_path,

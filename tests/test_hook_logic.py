@@ -652,6 +652,75 @@ class TestHookLogic(unittest.TestCase):
             f"Regression test failed: {res.stderr}\n{res.stdout}",
         )
 
+    def test_dom_grace_period_blocks_stale_dom_triggers_and_hook_harvests_live_comments(self):
+        script = r"""
+        const fs = require('fs');
+        const hook = require('./hook/auto_restart_hook.js');
+
+        let stops = 0;
+        const engine = new hook.AutoRestartEngine({
+            config: { enabled: true, cooldown_min_sec: 5, dom_grace_sec: 20 },
+            isLiveFn: () => true,
+            stopLiveFn: () => { stops++; },
+            startLiveFn: () => {},
+            domGraceOverrideMs: 80,
+            onStateChange: () => {}
+        });
+
+        // Transition into LIVE -> starts 20s (80ms in test) DOM grace window
+        engine.syncLiveStatus(true);
+
+        // 1. Stale DOM violation right after going LIVE MUST be ignored
+        const domBlocked = engine.triggerRestriction('restriction_text:reproduced content', false, { source: 'dom' });
+        if (domBlocked !== false || stops !== 0 || engine.state !== 'LIVE') {
+            throw new Error(`Expected DOM trigger to be ignored during grace window, got ret=${domBlocked}, stops=${stops}, state=${engine.state}`);
+        }
+
+        // 2. Real-time Layer 1 perception trigger MUST NOT be blocked by DOM grace
+        const engineL1 = new hook.AutoRestartEngine({
+            config: { enabled: true, cooldown_min_sec: 5, dom_grace_sec: 20 },
+            isLiveFn: () => true,
+            stopLiveFn: () => {},
+            startLiveFn: () => {},
+            domGraceOverrideMs: 5000,
+            onStateChange: () => {}
+        });
+        engineL1.syncLiveStatus(true);
+        const l1Allowed = engineL1.triggerRestriction('punishTypeId_3_room_nr', false, { source: 'perception' });
+        engineL1.cancelCooldown();
+        if (l1Allowed !== true) {
+            throw new Error('Expected Layer 1 perception trigger to work immediately even during DOM grace');
+        }
+
+        // 3. After DOM grace window expires, DOM trigger works normally
+        setTimeout(() => {
+            const domAfter = engine.triggerRestriction('restriction_text:reproduced content', false, { source: 'dom' });
+            engine.cancelCooldown();
+            if (domAfter !== true || stops !== 1) {
+                throw new Error(`Expected DOM trigger to fire after grace window, got ret=${domAfter}, stops=${stops}`);
+            }
+
+            // 4. Verify Main World harvests live comments & supports ADD_MARQUEE_SOURCE
+            const src = fs.readFileSync('./hook/auto_restart_hook.js', 'utf8');
+            if (!src.includes('getRollingOriginMessage')) {
+                throw new Error('Expected hook to harvest live comments via getRollingOriginMessage');
+            }
+            if (!src.includes('WRITE_LIVE_COMMENTS')) {
+                throw new Error('Expected hook preload IPC to persist live_comments.json via WRITE_LIVE_COMMENTS');
+            }
+            if (!src.includes('ADD_MARQUEE_SOURCE')) {
+                throw new Error('Expected hook to handle ADD_MARQUEE_SOURCE command');
+            }
+            console.log('DOM_GRACE_AND_MARQUEE_HOOK_PASSED');
+        }, 120);
+        """
+        res = subprocess.run(["node", "-e", script], capture_output=True, text=True)
+        self.assertIn(
+            "DOM_GRACE_AND_MARQUEE_HOOK_PASSED",
+            res.stdout,
+            f"DOM grace & marquee hook test failed: {res.stderr}\n{res.stdout}",
+        )
+
 
 if __name__ == "__main__":
     unittest.main()

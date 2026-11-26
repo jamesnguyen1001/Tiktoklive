@@ -47,6 +47,15 @@ def default_config() -> dict[str, Any]:
         "auto_chat_interval_max_sec": 360,
         "auto_chat_messages": [],
         "auto_chat_human_typing": True,
+        "dom_grace_sec": 20,
+        "marquee_enabled": True,
+        "marquee_port": 18765,
+        "marquee_filter_mode": "block_toxic",  # "block_toxic" | "strict_positive"
+        "marquee_template": "✨ Welcome {user} for commenting!",
+        "marquee_idle_text": "✨ Welcome to the LIVE! Drop a comment to see your name here ✨",
+        "marquee_font_size": 26,
+        "marquee_speed_px": 95,
+        "marquee_interleave_positive": True,
     }
 
 

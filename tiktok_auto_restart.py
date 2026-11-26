@@ -5,6 +5,7 @@ import sys
 import threading
 import time
 import tkinter as tk
+import webbrowser
 from pathlib import Path
 from tkinter import filedialog, messagebox, scrolledtext, ttk
 
@@ -31,6 +32,12 @@ from core.manager_core import (
     uninstall_hook_from_preload,
 )
 from core.monitor_service import LogWatcher, send_telegram_alert
+from core.marquee_overlay import (
+    DEFAULT_MARQUEE_IDLE_TEXT,
+    DEFAULT_MARQUEE_PORT,
+    DEFAULT_MARQUEE_TEMPLATE,
+    MarqueeOverlayServer,
+)
 from core.updater import (
     bump_patch_version,
     check_for_update,
@@ -95,7 +102,18 @@ class TikTokAutoRestartApp:
         self._last_video_summary_ts = 0.0
         self._tg_token_visible = False
 
+        self.marquee_server = MarqueeOverlayServer(
+            ipc_dir=self.ipc_dir,
+            config_getter=lambda: self.config,
+            port=int(self.config.get("marquee_port", DEFAULT_MARQUEE_PORT) or DEFAULT_MARQUEE_PORT),
+        )
+        try:
+            self.marquee_server.start()
+        except Exception:
+            pass
+
         self._build_ui()
+        self.root.protocol("WM_DELETE_WINDOW", self._on_close_window)
         self._refresh_hook_status_ui()
         self._refresh_video_summary_ui()
         self.root.after(2500, self._check_update_background)
@@ -515,14 +533,16 @@ class TikTokAutoRestartApp:
             font=("Segoe UI", 9),
         ).pack(side=tk.RIGHT)
 
-        # Lower 2-Tab Notebook: Tab 1 (Video Library & Logs) | Tab 2 (Auto-Chat Interaction)
+        # Lower 3-Tab Notebook: Tab 1 (Video Library & Logs) | Tab 2 (Auto-Chat) | Tab 3 (Live Marquee)
         self.notebook = ttk.Notebook(self.root)
         self.notebook.pack(fill=tk.BOTH, expand=True, padx=16, pady=(6, 12))
 
         tab_video_logs = ttk.Frame(self.notebook, style="TFrame")
         tab_chat = ttk.Frame(self.notebook, style="TFrame")
+        tab_marquee = ttk.Frame(self.notebook, style="TFrame")
         self.notebook.add(tab_video_logs, text="🎬 Kho Video & Nhật Ký")
         self.notebook.add(tab_chat, text="💬 Tương Tác Chat Tự Động")
+        self.notebook.add(tab_marquee, text="✨ Chữ Chạy LIVE")
 
         # 4. Video Library Rotation Card (inside Tab 1)
         card_video = ttk.Frame(tab_video_logs, style="Card.TFrame", padding=12)
@@ -848,6 +868,231 @@ class TikTokAutoRestartApp:
         )
         self.lbl_chat_status.pack(side=tk.LEFT, fill=tk.X, expand=True)
 
+        # Tab 3: Transparent Live Commenter Marquee Overlay Card
+        card_mq = ttk.Frame(tab_marquee, style="Card.TFrame", padding=12)
+        card_mq.pack(fill=tk.BOTH, expand=True, pady=(6, 0))
+
+        ttk.Label(
+            card_mq,
+            text="Chữ Chạy Động Tên Người Bình Luận (Tiếng Anh, Nền Trong Suốt, Lọc Tích Cực & Chặn Toxic)",
+            style="Section.TLabel",
+        ).pack(anchor=tk.W)
+
+        mq_row1 = ttk.Frame(card_mq, style="Card.TFrame")
+        mq_row1.pack(fill=tk.X, pady=(8, 4))
+
+        self.var_marquee_enabled = tk.BooleanVar(value=bool(self.config.get("marquee_enabled", True)))
+        tk.Checkbutton(
+            mq_row1,
+            text="Bật Chữ Chạy LIVE",
+            variable=self.var_marquee_enabled,
+            bg="#1b1e2b",
+            fg="#00e676",
+            selectcolor="#262a3b",
+            activebackground="#1b1e2b",
+            activeforeground="#00e676",
+            font=("Segoe UI", 10, "bold"),
+            command=self._save_config_from_ui,
+        ).pack(side=tk.LEFT, padx=(0, 14))
+
+        self.var_marquee_interleave = tk.BooleanVar(
+            value=bool(self.config.get("marquee_interleave_positive", True))
+        )
+        tk.Checkbutton(
+            mq_row1,
+            text="Xen kẽ ngẫu nhiên bình luận tích cực kèm tên user",
+            variable=self.var_marquee_interleave,
+            bg="#1b1e2b",
+            fg="#ffe066",
+            selectcolor="#262a3b",
+            activebackground="#1b1e2b",
+            activeforeground="#ffe066",
+            font=("Segoe UI", 9, "bold"),
+            command=self._save_config_from_ui,
+        ).pack(side=tk.LEFT, padx=(0, 14))
+
+        ttk.Label(mq_row1, text="Bộ lọc:").pack(side=tk.LEFT)
+        self._mq_filter_label_to_key = {
+            "Chặn tiêu cực & toxic (Khuyên dùng)": "block_toxic",
+            "Chỉ lấy cmt tích cực rõ ràng": "strict_positive",
+        }
+        self._mq_filter_key_to_label = {v: k for k, v in self._mq_filter_label_to_key.items()}
+        cur_mq_mode = self.config.get("marquee_filter_mode", "block_toxic")
+        self.var_marquee_filter_label = tk.StringVar(
+            value=self._mq_filter_key_to_label.get(cur_mq_mode, "Chặn tiêu cực & toxic (Khuyên dùng)")
+        )
+        mq_filter_combo = ttk.Combobox(
+            mq_row1,
+            textvariable=self.var_marquee_filter_label,
+            values=list(self._mq_filter_label_to_key.keys()),
+            width=30,
+            state="readonly",
+        )
+        mq_filter_combo.pack(side=tk.LEFT, padx=(6, 0))
+        mq_filter_combo.bind("<<ComboboxSelected>>", lambda _e: self._save_config_from_ui())
+
+        mq_row2 = ttk.Frame(card_mq, style="Card.TFrame")
+        mq_row2.pack(fill=tk.X, pady=6)
+        ttk.Label(mq_row2, text="Link nguồn Browser:").pack(side=tk.LEFT)
+        self.var_marquee_url = tk.StringVar(value=self.marquee_server.marquee_url)
+        tk.Entry(
+            mq_row2,
+            textvariable=self.var_marquee_url,
+            bg="#262a3b",
+            fg="#00f2ea",
+            readonlybackground="#262a3b",
+            relief=tk.FLAT,
+            state="readonly",
+            font=("Consolas", 9, "bold"),
+        ).pack(side=tk.LEFT, fill=tk.X, expand=True, padx=(8, 8), ipady=3)
+
+        tk.Button(
+            mq_row2,
+            text="📋 Copy Link",
+            command=self._on_copy_marquee_url_click,
+            bg="#32374d",
+            fg="#ffffff",
+            relief=tk.FLAT,
+            padx=10,
+            pady=4,
+            cursor="hand2",
+            font=("Segoe UI", 9),
+        ).pack(side=tk.LEFT, padx=(0, 6))
+
+        tk.Button(
+            mq_row2,
+            text="➕ Tự thêm vào Scene",
+            command=self._on_add_marquee_source_click,
+            bg="#00c853",
+            fg="#ffffff",
+            relief=tk.FLAT,
+            padx=10,
+            pady=4,
+            cursor="hand2",
+            font=("Segoe UI", 9, "bold"),
+        ).pack(side=tk.LEFT, padx=(0, 6))
+
+        tk.Button(
+            mq_row2,
+            text="🌐 Xem thử",
+            command=lambda: webbrowser.open(self.marquee_server.marquee_url),
+            bg="#2d3246",
+            fg="#00f2ea",
+            relief=tk.FLAT,
+            padx=10,
+            pady=4,
+            cursor="hand2",
+            font=("Segoe UI", 9, "bold"),
+        ).pack(side=tk.LEFT)
+
+        mq_row3 = ttk.Frame(card_mq, style="Card.TFrame")
+        mq_row3.pack(fill=tk.X, pady=4)
+        ttk.Label(mq_row3, text="Mẫu Welcome ({user}):").pack(side=tk.LEFT)
+        self.var_marquee_template = tk.StringVar(
+            value=str(self.config.get("marquee_template") or DEFAULT_MARQUEE_TEMPLATE)
+        )
+        tk.Entry(
+            mq_row3,
+            textvariable=self.var_marquee_template,
+            bg="#262a3b",
+            fg="#ffffff",
+            insertbackground="#ffffff",
+            relief=tk.FLAT,
+            font=("Segoe UI", 9),
+        ).pack(side=tk.LEFT, fill=tk.X, expand=True, padx=(8, 12), ipady=3)
+
+        ttk.Label(mq_row3, text="Cỡ chữ (px):").pack(side=tk.LEFT)
+        self.var_marquee_font_size = tk.StringVar(value=str(self.config.get("marquee_font_size", 26)))
+        tk.Entry(
+            mq_row3,
+            textvariable=self.var_marquee_font_size,
+            width=4,
+            bg="#262a3b",
+            fg="#fff",
+            insertbackground="#fff",
+            relief=tk.FLAT,
+        ).pack(side=tk.LEFT, padx=(4, 10), ipady=2)
+
+        ttk.Label(mq_row3, text="Tốc độ:").pack(side=tk.LEFT)
+        self.var_marquee_speed_px = tk.StringVar(value=str(self.config.get("marquee_speed_px", 95)))
+        tk.Entry(
+            mq_row3,
+            textvariable=self.var_marquee_speed_px,
+            width=4,
+            bg="#262a3b",
+            fg="#fff",
+            insertbackground="#fff",
+            relief=tk.FLAT,
+        ).pack(side=tk.LEFT, padx=(4, 0), ipady=2)
+
+        mq_row4 = ttk.Frame(card_mq, style="Card.TFrame")
+        mq_row4.pack(fill=tk.X, pady=4)
+        ttk.Label(mq_row4, text="Câu chờ khi chưa có cmt:").pack(side=tk.LEFT)
+        self.var_marquee_idle_text = tk.StringVar(
+            value=str(self.config.get("marquee_idle_text") or DEFAULT_MARQUEE_IDLE_TEXT)
+        )
+        tk.Entry(
+            mq_row4,
+            textvariable=self.var_marquee_idle_text,
+            bg="#262a3b",
+            fg="#ffffff",
+            insertbackground="#ffffff",
+            relief=tk.FLAT,
+            font=("Segoe UI", 9),
+        ).pack(side=tk.LEFT, fill=tk.X, expand=True, padx=(8, 0), ipady=3)
+
+        mq_row5 = ttk.Frame(card_mq, style="Card.TFrame")
+        mq_row5.pack(fill=tk.X, pady=(10, 4))
+
+        tk.Button(
+            mq_row5,
+            text="💾 Lưu Cấu Hình Chữ Chạy",
+            command=self._save_config_from_ui,
+            bg="#00b0ff",
+            fg="#ffffff",
+            relief=tk.FLAT,
+            padx=12,
+            pady=4,
+            cursor="hand2",
+            font=("Segoe UI", 9, "bold"),
+        ).pack(side=tk.LEFT, padx=(0, 8))
+
+        tk.Button(
+            mq_row5,
+            text="🧪 Thêm User Test (Xem Chạy Chữ)",
+            command=self._on_inject_test_marquee_comments_click,
+            bg="#7c4dff",
+            fg="#ffffff",
+            relief=tk.FLAT,
+            padx=12,
+            pady=4,
+            cursor="hand2",
+            font=("Segoe UI", 9, "bold"),
+        ).pack(side=tk.LEFT, padx=(0, 8))
+
+        tk.Button(
+            mq_row5,
+            text="🧹 Xóa DS cmt",
+            command=self._on_clear_marquee_comments_click,
+            bg="#3a3d4d",
+            fg="#ffffff",
+            relief=tk.FLAT,
+            padx=10,
+            pady=4,
+            cursor="hand2",
+            font=("Segoe UI", 9),
+        ).pack(side=tk.LEFT)
+
+        self.lbl_marquee_status = tk.Label(
+            card_mq,
+            text="✨ Chữ Chạy LIVE đang sẵn sàng — Bấm '➕ Tự thêm vào Scene' hoặc dán Link vào Add source → Link của TikTok LIVE Studio.",
+            bg="#1b1e2b",
+            fg="#9ea4b8",
+            font=("Segoe UI", 9),
+            anchor="w",
+        )
+        self.lbl_marquee_status.pack(fill=tk.X, pady=(8, 0))
+
     def _choose_custom_dir(self):
         chosen = filedialog.askdirectory(title="Chọn thư mục cài đặt TikTok LIVE Studio")
         if not chosen:
@@ -1111,6 +1356,15 @@ class TikTokAutoRestartApp:
             self.var_chat_min_min.get(),
             self.var_chat_max_min.get(),
         )
+        try:
+            mq_font = max(16, min(54, int(self.var_marquee_font_size.get().strip())))
+        except ValueError:
+            mq_font = 26
+        try:
+            mq_speed = max(30, min(260, int(self.var_marquee_speed_px.get().strip())))
+        except ValueError:
+            mq_speed = 95
+        mq_mode = self._mq_filter_label_to_key.get(self.var_marquee_filter_label.get(), "block_toxic")
 
         self.config.update(
             {
@@ -1138,11 +1392,82 @@ class TikTokAutoRestartApp:
                 "auto_chat_interval_max_sec": chat_max_sec,
                 "auto_chat_messages": chat_messages,
                 "auto_chat_human_typing": bool(self.var_chat_human_typing.get()),
+                "marquee_enabled": bool(self.var_marquee_enabled.get()),
+                "marquee_filter_mode": mq_mode,
+                "marquee_template": self.var_marquee_template.get().strip() or DEFAULT_MARQUEE_TEMPLATE,
+                "marquee_idle_text": self.var_marquee_idle_text.get().strip() or DEFAULT_MARQUEE_IDLE_TEXT,
+                "marquee_font_size": mq_font,
+                "marquee_speed_px": mq_speed,
+                "marquee_interleave_positive": bool(self.var_marquee_interleave.get()),
             }
         )
         atomic_write_json(self.config_path, self.config)
         self.lbl_chat_msg_count.configure(text=f"Đang có: {len(chat_messages)} câu")
         self._refresh_video_summary_ui()
+
+    def _on_copy_marquee_url_click(self):
+        url = self.marquee_server.marquee_url
+        try:
+            self.root.clipboard_clear()
+            self.root.clipboard_append(url)
+            self.root.update()
+        except Exception:
+            pass
+        self.lbl_marquee_status.configure(
+            text=f"📋 Đã copy link: {url} — Dán vào Add source → Link trong TikTok LIVE Studio!",
+            fg="#00e676",
+        )
+
+    def _on_add_marquee_source_click(self):
+        self._save_config_from_ui()
+        url = self.marquee_server.marquee_url
+        self.watcher.issue_command("ADD_MARQUEE_SOURCE", {"url": url})
+        append_event_log(
+            self.ipc_dir,
+            "USER_ADD_MARQUEE",
+            f"Đã gửi lệnh tự động thêm nguồn Link 'Live Marquee' ({url}) vào Scene TikTok LIVE Studio.",
+            {},
+        )
+        self.lbl_marquee_status.configure(
+            text="➕ Đã gửi lệnh thêm nguồn 'Live Marquee' vào Scene! Kiểm tra cửa sổ TikTok LIVE Studio để kéo vị trí.",
+            fg="#00f2ea",
+        )
+
+    def _on_inject_test_marquee_comments_click(self):
+        self._save_config_from_ui()
+        now_ms = int(time.time() * 1000)
+        sample_doc = {
+            "anchor_user_id": "",
+            "updated_ts": now_ms,
+            "comments": [
+                {"id": f"t1_{now_ms}", "user_id": "test_1", "nickname": "Alex_US", "content": "Hello from California!", "ts": now_ms},
+                {"id": f"t2_{now_ms}", "user_id": "test_2", "nickname": "Maya_Star", "content": "Awesome video! Love this LIVE 🔥❤️", "ts": now_ms + 1},
+                {"id": f"t3_{now_ms}", "user_id": "test_3", "nickname": "Liam99", "content": "So cool and funny haha 👏", "ts": now_ms + 2},
+                {"id": f"t4_{now_ms}", "user_id": "test_4", "nickname": "TrollBot", "content": "fake recorded loop report", "ts": now_ms + 3},
+            ],
+        }
+        atomic_write_json(self.ipc_dir / "live_comments.json", sample_doc)
+        self.lbl_marquee_status.configure(
+            text="🧪 Đã nạp 4 cmt mẫu (3 hợp lệ + 1 toxic bị chặn) -> Bấm '🌐 Xem thử' hoặc nhìn màn hình LIVE Studio!",
+            fg="#ffe066",
+        )
+
+    def _on_clear_marquee_comments_click(self):
+        atomic_write_json(self.ipc_dir / "live_comments.json", {"anchor_user_id": "", "updated_ts": int(time.time() * 1000), "comments": []})
+        self.lbl_marquee_status.configure(
+            text="🧹 Đã xóa danh sách bình luận chạy chữ (chuyển về câu chào mặc định).",
+            fg="#9ea4b8",
+        )
+
+    def _on_close_window(self):
+        try:
+            self.marquee_server.stop()
+        except Exception:
+            pass
+        try:
+            self.root.destroy()
+        except Exception:
+            pass
 
     def _clear_event_logs(self):
         ev_file = self.ipc_dir / "events.jsonl"
@@ -1567,6 +1892,19 @@ class TikTokAutoRestartApp:
                 self.lbl_chat_status.configure(
                     text=f"💬 Đã gửi: {chat_cnt} tin | {'Đang chờ lên LIVE...' if self.config.get('auto_chat_enabled') else 'Đang tắt'}",
                     fg="#9ea4b8",
+                )
+
+            # Update Live Marquee stats
+            mq_payload = self.marquee_server.get_current_payload()
+            mq_stats = mq_payload.get("stats") or {}
+            if mq_stats.get("total_raw", 0) > 0:
+                self.lbl_marquee_status.configure(
+                    text=(
+                        f"✨ Chữ Chạy LIVE: {mq_stats.get('safe_count', 0)} người hợp lệ | "
+                        f"🌟 {mq_stats.get('positive_count', 0)} cmt tích cực | "
+                        f"🛡️ Đã chặn {mq_stats.get('blocked_count', 0)} toxic/spam"
+                    ),
+                    fg="#00e676",
                 )
 
             events = read_recent_events(self.ipc_dir, limit=120)
