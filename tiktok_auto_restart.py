@@ -1,0 +1,1427 @@
+import argparse
+import os
+import subprocess
+import sys
+import threading
+import time
+import tkinter as tk
+from pathlib import Path
+from tkinter import filedialog, messagebox, scrolledtext, ttk
+
+from core.chat_config import (
+    parse_comment_lines,
+    parse_greeting_list,
+    sanitize_chat_intervals,
+)
+from core.manager_core import (
+    append_event_log,
+    atomic_write_json,
+    check_hook_status,
+    compute_events_signature,
+    default_config,
+    discover_tiktok_studio_paths,
+    get_appdata_dir,
+    get_ipc_dir,
+    install_hook_to_preload,
+    is_tiktok_studio_running,
+    read_recent_events,
+    restart_tiktok_studio,
+    run_elevated_hook_action,
+    safe_read_json,
+    uninstall_hook_from_preload,
+)
+from core.monitor_service import LogWatcher, send_telegram_alert
+from core.updater import check_for_update, download_and_apply_update, read_local_version
+from core.video_library import get_library_summary, pick_next_video
+
+BASE_DIR = Path(__file__).resolve().parent
+HOOK_JS_PATH = BASE_DIR / "hook" / "auto_restart_hook.js"
+
+STATUS_LABELS_VI = {
+    "IDLE": ("⚪ ĐANG CHỜ (Chưa phát LIVE)", "#00f2ea"),
+    "LIVE": ("🟢 ĐANG CANH LIVE (Hoạt động ngầm 100%)", "#00e676"),
+    "STOPPING": ("🟠 ĐANG TẮT LIVE TỰ ĐỘNG...", "#ffb800"),
+    "WAITING_COOLDOWN": ("⏳ ĐANG ĐẾM NGƯỢC NGHỈ CHỜ PHÁT LẠI", "#ffb800"),
+    "STARTING": ("🔵 ĐANG TỰ ĐỘNG PHÁT LIVE LẠI...", "#00f2ea"),
+    "PAUSED_BREAKER": ("🔴 CẦU CHÌ NGẮT MẠCH (Tạm dừng bảo vệ kênh)", "#ff3b5c"),
+    "PAUSED_FATAL": ("🚨 DỪNG KHẨN CẤP (Captcha / Khóa LIVE)", "#ff3b5c"),
+}
+
+
+class TikTokAutoRestartApp:
+    def __init__(self, root: tk.Tk):
+        self.root = root
+        self.local_version_info = read_local_version(BASE_DIR)
+        self._latest_update_info = None
+        self._update_busy = False
+        ver_str = self.local_version_info.get("version", "2.3.0")
+        self.root.title(f"TikTok LIVE Studio - Auto Restart, Kho Video & Tương Tác Chat (v{ver_str} Multi-VM)")
+        self.root.geometry("940x860")
+        self.root.minsize(860, 760)
+        self.root.configure(bg="#12141c")
+
+        self.appdata_dir = get_appdata_dir()
+        self.ipc_dir = get_ipc_dir(self.appdata_dir)
+        self.config_path = self.ipc_dir / "config.json"
+        self.video_state_path = self.ipc_dir / "video_state.json"
+
+        self.config = default_config()
+        saved_cfg = safe_read_json(self.config_path, default=None)
+        if saved_cfg:
+            self.config.update(saved_cfg)
+        else:
+            atomic_write_json(self.config_path, self.config)
+
+        extra_roots = [Path(self.config["custom_install_dir"])] if self.config.get("custom_install_dir") else None
+        self.studio_info = discover_tiktok_studio_paths(extra_search_roots=extra_roots)
+        self.watcher = LogWatcher(
+            ipc_dir=self.ipc_dir,
+            logs_dir=self.appdata_dir / "logs",
+            hook_js_path=HOOK_JS_PATH,
+            discover_fn=self._discover_preloads_for_watcher,
+            rescan_interval_sec=30.0,
+            async_alerts=True,
+        )
+        self._last_event_sig = None
+        self._last_proc_check_ts = 0.0
+        self._last_studio_running = False
+        self._last_video_summary_ts = 0.0
+        self._tg_token_visible = False
+
+        self._build_ui()
+        self._refresh_hook_status_ui()
+        self._refresh_video_summary_ui()
+        self.root.after(2500, self._check_update_background)
+        self._poll_loop()
+
+    def _build_ui(self):
+        style = ttk.Style()
+        style.theme_use("clam")
+        style.configure("TFrame", background="#12141c")
+        style.configure("Card.TFrame", background="#1b1e2b")
+        style.configure("TLabel", background="#1b1e2b", foreground="#e8eaf0", font=("Segoe UI", 10))
+        style.configure("Header.TLabel", background="#12141c", foreground="#00f2ea", font=("Segoe UI", 14, "bold"))
+        style.configure("Section.TLabel", background="#1b1e2b", foreground="#00f2ea", font=("Segoe UI", 10, "bold"))
+        style.configure("TNotebook", background="#12141c", borderwidth=0)
+        style.configure(
+            "TNotebook.Tab",
+            background="#1b1e2b",
+            foreground="#9ea4b8",
+            padding=(14, 6),
+            font=("Segoe UI", 9, "bold"),
+        )
+        style.map(
+            "TNotebook.Tab",
+            background=[("selected", "#232738")],
+            foreground=[("selected", "#00f2ea")],
+        )
+
+        # Top Header
+        header_frame = ttk.Frame(self.root)
+        header_frame.pack(fill=tk.X, padx=16, pady=(12, 6))
+        ttk.Label(
+            header_frame,
+            text="⚡ TOOL TỰ ĐỘNG TẮT & PHÁT LẠI TIKTOK LIVE STUDIO",
+            style="Header.TLabel",
+        ).pack(side=tk.LEFT)
+        self.btn_update = tk.Button(
+            header_frame,
+            text=f"⬆️ Kiểm tra Update (v{self.local_version_info.get('version', '2.3.0')})",
+            command=self._on_check_update_click,
+            bg="#2d3246",
+            fg="#00f2ea",
+            activebackground="#3b425c",
+            activeforeground="#ffffff",
+            relief=tk.FLAT,
+            padx=10,
+            pady=4,
+            cursor="hand2",
+            font=("Segoe UI", 9, "bold"),
+        )
+        self.btn_update.pack(side=tk.RIGHT)
+
+        # 1. Path & Hook Installation Card
+        card_hook = ttk.Frame(self.root, style="Card.TFrame", padding=12)
+        card_hook.pack(fill=tk.X, padx=16, pady=6)
+
+        ttk.Label(card_hook, text="1. Đường dẫn TikTok LIVE Studio & Trạng thái Hook (Tương thích mọi máy & VM)", style="Section.TLabel").pack(anchor=tk.W)
+
+        path_row = ttk.Frame(card_hook, style="Card.TFrame")
+        path_row.pack(fill=tk.X, pady=(6, 4))
+        ttk.Label(path_row, text="Thư mục cài đặt:").pack(side=tk.LEFT)
+        self.path_var = tk.StringVar(value=str(self.studio_info.get("install_dir") or "Chưa tìm thấy"))
+        path_entry = tk.Entry(
+            path_row,
+            textvariable=self.path_var,
+            bg="#262a3b",
+            fg="#ffffff",
+            insertbackground="#ffffff",
+            relief=tk.FLAT,
+            font=("Segoe UI", 9),
+        )
+        path_entry.pack(side=tk.LEFT, fill=tk.X, expand=True, padx=8, ipady=3)
+        tk.Button(
+            path_row,
+            text="Chọn thư mục...",
+            command=self._choose_custom_dir,
+            bg="#32374d",
+            fg="#ffffff",
+            relief=tk.FLAT,
+            padx=10,
+            cursor="hand2",
+        ).pack(side=tk.LEFT)
+
+        hook_status_row = ttk.Frame(card_hook, style="Card.TFrame")
+        hook_status_row.pack(fill=tk.X, pady=(4, 4))
+        self.hook_status_label = tk.Label(
+            hook_status_row,
+            text="Đang kiểm tra Hook...",
+            bg="#1b1e2b",
+            fg="#ffb800",
+            font=("Segoe UI", 10, "bold"),
+            anchor="w",
+        )
+        self.hook_status_label.pack(side=tk.LEFT, fill=tk.X, expand=True)
+
+        hook_btn_row = ttk.Frame(card_hook, style="Card.TFrame")
+        hook_btn_row.pack(fill=tk.X, pady=(2, 2))
+
+        tk.Button(
+            hook_btn_row,
+            text="✅ Kích hoạt / Cập nhật Hook",
+            command=self._on_install_hook_click,
+            bg="#00c853",
+            fg="#ffffff",
+            relief=tk.FLAT,
+            padx=14,
+            pady=5,
+            cursor="hand2",
+            font=("Segoe UI", 9, "bold"),
+        ).pack(side=tk.LEFT, padx=(0, 8))
+
+        tk.Button(
+            hook_btn_row,
+            text="🔄 Khởi động lại TikTok LIVE Studio",
+            command=self._on_restart_studio_click,
+            bg="#2d3246",
+            fg="#00f2ea",
+            relief=tk.FLAT,
+            padx=12,
+            pady=5,
+            cursor="hand2",
+            font=("Segoe UI", 9, "bold"),
+        ).pack(side=tk.LEFT, padx=(0, 8))
+
+        tk.Button(
+            hook_btn_row,
+            text="Khôi phục gốc (Gỡ Hook)",
+            command=self._on_uninstall_hook_click,
+            bg="#3a3d4d",
+            fg="#ffffff",
+            relief=tk.FLAT,
+            padx=12,
+            pady=5,
+            cursor="hand2",
+            font=("Segoe UI", 9),
+        ).pack(side=tk.LEFT)
+
+        # 2. Live Status & Real-time Countdown Card
+        card_state = ttk.Frame(self.root, style="Card.TFrame", padding=12)
+        card_state.pack(fill=tk.X, padx=16, pady=6)
+
+        ttk.Label(card_state, text="2. Trạng thái Hoạt động Thời gian thực (Ẩn/Minimize cửa sổ vẫn chạy 100%)", style="Section.TLabel").pack(anchor=tk.W)
+
+        state_grid = ttk.Frame(card_state, style="Card.TFrame")
+        state_grid.pack(fill=tk.X, pady=(6, 4))
+
+        self.state_banner = tk.Label(
+            state_grid,
+            text="⚪ ĐANG CHỜ KẾT NỐI VỚI TIKTOK LIVE STUDIO...",
+            bg="#232738",
+            fg="#00f2ea",
+            font=("Segoe UI", 12, "bold"),
+            padx=14,
+            pady=8,
+            anchor="w",
+        )
+        self.state_banner.pack(fill=tk.X, pady=(0, 6))
+
+        metrics_row = ttk.Frame(card_state, style="Card.TFrame")
+        metrics_row.pack(fill=tk.X)
+
+        self.lbl_countdown = tk.Label(
+            metrics_row,
+            text="⏱ Đếm ngược: 0s",
+            bg="#1b1e2b",
+            fg="#ffb800",
+            font=("Segoe UI", 10, "bold"),
+        )
+        self.lbl_countdown.pack(side=tk.LEFT, padx=(0, 20))
+
+        self.lbl_restarts = tk.Label(
+            metrics_row,
+            text="🔁 Tổng lần phát lại: 0 (Trong 1h qua: 0)",
+            bg="#1b1e2b",
+            fg="#e8eaf0",
+            font=("Segoe UI", 10),
+        )
+        self.lbl_restarts.pack(side=tk.LEFT, padx=(0, 20))
+
+        heartbeat_row = ttk.Frame(card_state, style="Card.TFrame")
+        heartbeat_row.pack(fill=tk.X, pady=(4, 0))
+
+        self.lbl_heartbeat = tk.Label(
+            heartbeat_row,
+            text="💓 Tín hiệu Hook: Đang chờ...",
+            bg="#1b1e2b",
+            fg="#9ea4b8",
+            font=("Segoe UI", 9, "bold"),
+            anchor="w",
+        )
+        self.lbl_heartbeat.pack(side=tk.LEFT, fill=tk.X, expand=True)
+
+        action_row = ttk.Frame(card_state, style="Card.TFrame")
+        action_row.pack(fill=tk.X, pady=(8, 0))
+
+        tk.Button(
+            action_row,
+            text="🚀 TEST TẮT LIVE & PHÁT LẠI NGAY (Nghỉ 30s)",
+            command=self._on_test_restart_click,
+            bg="#fe2c55",
+            fg="#ffffff",
+            relief=tk.FLAT,
+            padx=14,
+            pady=5,
+            cursor="hand2",
+            font=("Segoe UI", 9, "bold"),
+        ).pack(side=tk.LEFT, padx=(0, 8))
+
+        tk.Button(
+            action_row,
+            text="⏹ Hủy Đếm Ngược",
+            command=lambda: self.watcher.issue_command("CANCEL_COOLDOWN"),
+            bg="#3a3d4d",
+            fg="#ffffff",
+            relief=tk.FLAT,
+            padx=12,
+            pady=5,
+            cursor="hand2",
+            font=("Segoe UI", 9),
+        ).pack(side=tk.LEFT, padx=(0, 8))
+
+        tk.Button(
+            action_row,
+            text="🔓 Mở khóa Cầu chì (Reset Breaker)",
+            command=lambda: self.watcher.issue_command("RESET_BREAKER"),
+            bg="#2d3246",
+            fg="#00f2ea",
+            relief=tk.FLAT,
+            padx=12,
+            pady=5,
+            cursor="hand2",
+            font=("Segoe UI", 9),
+        ).pack(side=tk.LEFT)
+
+        # 3. Configuration & Circuit Breaker & Telegram Card
+        card_cfg = ttk.Frame(self.root, style="Card.TFrame", padding=12)
+        card_cfg.pack(fill=tk.X, padx=16, pady=6)
+
+        ttk.Label(card_cfg, text="3. Cấu hình Thời gian nghỉ (30s), Cầu chì Bảo vệ Kênh & Cảnh báo Telegram (Multi-VM)", style="Section.TLabel").pack(anchor=tk.W)
+
+        row1 = ttk.Frame(card_cfg, style="Card.TFrame")
+        row1.pack(fill=tk.X, pady=(6, 4))
+
+        self.var_enabled = tk.BooleanVar(value=bool(self.config.get("enabled", True)))
+        tk.Checkbutton(
+            row1,
+            text="Bật Tự động Tắt & Phát lại khi bị hạn chế",
+            variable=self.var_enabled,
+            bg="#1b1e2b",
+            fg="#00e676",
+            selectcolor="#262a3b",
+            activebackground="#1b1e2b",
+            activeforeground="#00e676",
+            font=("Segoe UI", 10, "bold"),
+            command=self._save_config_from_ui,
+        ).pack(side=tk.LEFT, padx=(0, 16))
+
+        ttk.Label(row1, text="Thời gian nghỉ (giây):").pack(side=tk.LEFT)
+        self.var_cooldown_min = tk.StringVar(value=str(self.config.get("cooldown_min_sec", 30)))
+        tk.Entry(row1, textvariable=self.var_cooldown_min, width=6, bg="#262a3b", fg="#fff", insertbackground="#fff", relief=tk.FLAT).pack(side=tk.LEFT, padx=4, ipady=2)
+
+        self.var_use_jitter = tk.BooleanVar(value=bool(self.config.get("use_jitter", False)))
+        tk.Checkbutton(
+            row1,
+            text="Random Jitter đến (giây):",
+            variable=self.var_use_jitter,
+            bg="#1b1e2b",
+            fg="#e8eaf0",
+            selectcolor="#262a3b",
+            activebackground="#1b1e2b",
+            command=self._save_config_from_ui,
+        ).pack(side=tk.LEFT, padx=(8, 2))
+        self.var_cooldown_max = tk.StringVar(value=str(self.config.get("cooldown_max_sec", 40)))
+        tk.Entry(row1, textvariable=self.var_cooldown_max, width=6, bg="#262a3b", fg="#fff", insertbackground="#fff", relief=tk.FLAT).pack(side=tk.LEFT, padx=4, ipady=2)
+
+        row2 = ttk.Frame(card_cfg, style="Card.TFrame")
+        row2.pack(fill=tk.X, pady=4)
+
+        ttk.Label(row2, text="Cầu chì (Số lần tối đa / 1 giờ):").pack(side=tk.LEFT)
+        self.var_max_hour = tk.StringVar(value=str(self.config.get("max_restarts_per_hour", 5)))
+        tk.Entry(row2, textvariable=self.var_max_hour, width=5, bg="#262a3b", fg="#fff", insertbackground="#fff", relief=tk.FLAT).pack(side=tk.LEFT, padx=(4, 16), ipady=2)
+
+        ttk.Label(row2, text="Chế độ lọc:").pack(side=tk.LEFT)
+        self.var_filter_mode = tk.StringVar(value=self.config.get("filter_mode", "strict_restriction"))
+        filter_combo = ttk.Combobox(
+            row2,
+            textvariable=self.var_filter_mode,
+            values=["strict_restriction", "all_warnings"],
+            state="readonly",
+            width=20,
+        )
+        filter_combo.pack(side=tk.LEFT, padx=6)
+        filter_combo.bind("<<ComboboxSelected>>", lambda _e: self._save_config_from_ui())
+
+        self.var_auto_rehook = tk.BooleanVar(value=bool(self.config.get("auto_rehook", True)))
+        tk.Checkbutton(
+            row2,
+            text="Tự gắn lại Hook khi TikTok cập nhật",
+            variable=self.var_auto_rehook,
+            bg="#1b1e2b",
+            fg="#e8eaf0",
+            selectcolor="#262a3b",
+            activebackground="#1b1e2b",
+            command=self._save_config_from_ui,
+        ).pack(side=tk.LEFT, padx=10)
+
+        row2b = ttk.Frame(card_cfg, style="Card.TFrame")
+        row2b.pack(fill=tk.X, pady=(0, 4))
+        self.var_disable_allow_gifts = tk.BooleanVar(
+            value=bool(self.config.get("disable_allow_gifts_before_live", True))
+        )
+        tk.Checkbutton(
+            row2b,
+            text="Tự tắt Allow Gifts (không nhận quà) trước khi LIVE",
+            variable=self.var_disable_allow_gifts,
+            bg="#1b1e2b",
+            fg="#ffb800",
+            selectcolor="#262a3b",
+            activebackground="#1b1e2b",
+            activeforeground="#ffb800",
+            font=("Segoe UI", 9, "bold"),
+            command=self._save_config_from_ui,
+        ).pack(side=tk.LEFT, padx=(0, 16))
+
+        self.var_enable_auto_post = tk.BooleanVar(
+            value=bool(self.config.get("enable_auto_post_before_live", True))
+        )
+        tk.Checkbutton(
+            row2b,
+            text="Tự bật Auto-post during LIVE trước khi LIVE",
+            variable=self.var_enable_auto_post,
+            bg="#1b1e2b",
+            fg="#00e676",
+            selectcolor="#262a3b",
+            activebackground="#1b1e2b",
+            activeforeground="#00e676",
+            font=("Segoe UI", 9, "bold"),
+            command=self._save_config_from_ui,
+        ).pack(side=tk.LEFT)
+
+        row3 = ttk.Frame(card_cfg, style="Card.TFrame")
+        row3.pack(fill=tk.X, pady=(4, 2))
+
+        ttk.Label(row3, text="Tên Máy/VM:").pack(side=tk.LEFT)
+        self.var_machine = tk.StringVar(value=self.config.get("machine_name", "PC-LIVE"))
+        tk.Entry(row3, textvariable=self.var_machine, width=12, bg="#262a3b", fg="#fff", insertbackground="#fff", relief=tk.FLAT).pack(side=tk.LEFT, padx=(4, 10), ipady=2)
+
+        ttk.Label(row3, text="Telegram Bot Token:").pack(side=tk.LEFT)
+        self.var_tg_token = tk.StringVar(value=self.config.get("telegram_bot_token", ""))
+        self.entry_tg_token = tk.Entry(
+            row3,
+            textvariable=self.var_tg_token,
+            show="*",
+            width=20,
+            bg="#262a3b",
+            fg="#fff",
+            insertbackground="#fff",
+            relief=tk.FLAT,
+        )
+        self.entry_tg_token.pack(side=tk.LEFT, padx=(4, 2), ipady=2)
+        tk.Button(
+            row3,
+            text="👁",
+            command=self._toggle_tg_token_visibility,
+            bg="#32374d",
+            fg="#ffffff",
+            relief=tk.FLAT,
+            padx=4,
+            cursor="hand2",
+            font=("Segoe UI", 8),
+        ).pack(side=tk.LEFT, padx=(0, 8))
+
+        ttk.Label(row3, text="Chat ID:").pack(side=tk.LEFT)
+        self.var_tg_chat = tk.StringVar(value=self.config.get("telegram_chat_id", ""))
+        tk.Entry(row3, textvariable=self.var_tg_chat, width=12, bg="#262a3b", fg="#fff", insertbackground="#fff", relief=tk.FLAT).pack(side=tk.LEFT, padx=4, ipady=2)
+
+        tk.Button(
+            row3,
+            text="💾 Lưu Cấu Hình",
+            command=self._save_config_from_ui,
+            bg="#00b0ff",
+            fg="#ffffff",
+            relief=tk.FLAT,
+            padx=10,
+            pady=3,
+            cursor="hand2",
+            font=("Segoe UI", 9, "bold"),
+        ).pack(side=tk.RIGHT, padx=(6, 0))
+
+        tk.Button(
+            row3,
+            text="Test Telegram",
+            command=self._on_test_telegram_click,
+            bg="#32374d",
+            fg="#ffffff",
+            relief=tk.FLAT,
+            padx=8,
+            pady=3,
+            cursor="hand2",
+            font=("Segoe UI", 9),
+        ).pack(side=tk.RIGHT)
+
+        # Lower 2-Tab Notebook: Tab 1 (Video Library & Logs) | Tab 2 (Auto-Chat Interaction)
+        self.notebook = ttk.Notebook(self.root)
+        self.notebook.pack(fill=tk.BOTH, expand=True, padx=16, pady=(6, 12))
+
+        tab_video_logs = ttk.Frame(self.notebook, style="TFrame")
+        tab_chat = ttk.Frame(self.notebook, style="TFrame")
+        self.notebook.add(tab_video_logs, text="🎬 Kho Video & Nhật Ký")
+        self.notebook.add(tab_chat, text="💬 Tương Tác Chat Tự Động")
+
+        # 4. Video Library Rotation Card (inside Tab 1)
+        card_video = ttk.Frame(tab_video_logs, style="Card.TFrame", padding=12)
+        card_video.pack(fill=tk.X, pady=(6, 6))
+
+        ttk.Label(
+            card_video,
+            text="4. Kho Video Tự Động Đổi (Ngẫu nhiên không trùng khi Auto-Restart)",
+            style="Section.TLabel",
+        ).pack(anchor=tk.W)
+
+        vid_row1 = ttk.Frame(card_video, style="Card.TFrame")
+        vid_row1.pack(fill=tk.X, pady=(6, 4))
+
+        self.var_video_enabled = tk.BooleanVar(value=bool(self.config.get("video_rotation_enabled", False)))
+        tk.Checkbutton(
+            vid_row1,
+            text="Tự động đổi video trong kho khi Auto-Restart",
+            variable=self.var_video_enabled,
+            bg="#1b1e2b",
+            fg="#00e676",
+            selectcolor="#262a3b",
+            activebackground="#1b1e2b",
+            activeforeground="#00e676",
+            font=("Segoe UI", 10, "bold"),
+            command=self._save_config_from_ui,
+        ).pack(side=tk.LEFT, padx=(0, 14))
+
+        ttk.Label(vid_row1, text="Tên nguồn Video (để trống = tự nhận):").pack(side=tk.LEFT)
+        self.var_video_source_name = tk.StringVar(value=self.config.get("video_source_name", ""))
+        tk.Entry(
+            vid_row1,
+            textvariable=self.var_video_source_name,
+            width=18,
+            bg="#262a3b",
+            fg="#fff",
+            insertbackground="#fff",
+            relief=tk.FLAT,
+        ).pack(side=tk.LEFT, padx=6, ipady=2)
+
+        vid_row2 = ttk.Frame(card_video, style="Card.TFrame")
+        vid_row2.pack(fill=tk.X, pady=4)
+
+        ttk.Label(vid_row2, text="Thư mục kho video:").pack(side=tk.LEFT)
+        self.var_video_dir = tk.StringVar(value=self.config.get("video_library_dir", ""))
+        tk.Entry(
+            vid_row2,
+            textvariable=self.var_video_dir,
+            bg="#262a3b",
+            fg="#ffffff",
+            insertbackground="#ffffff",
+            relief=tk.FLAT,
+            font=("Segoe UI", 9),
+        ).pack(side=tk.LEFT, fill=tk.X, expand=True, padx=8, ipady=3)
+
+        tk.Button(
+            vid_row2,
+            text="Chọn kho...",
+            command=self._choose_video_library_dir,
+            bg="#32374d",
+            fg="#ffffff",
+            relief=tk.FLAT,
+            padx=10,
+            pady=3,
+            cursor="hand2",
+            font=("Segoe UI", 9),
+        ).pack(side=tk.LEFT, padx=(0, 6))
+
+        tk.Button(
+            vid_row2,
+            text="🔀 Đổi Video Ngay",
+            command=self._on_switch_video_now_click,
+            bg="#7c4dff",
+            fg="#ffffff",
+            relief=tk.FLAT,
+            padx=12,
+            pady=3,
+            cursor="hand2",
+            font=("Segoe UI", 9, "bold"),
+        ).pack(side=tk.LEFT)
+
+        vid_row_periodic = ttk.Frame(card_video, style="Card.TFrame")
+        vid_row_periodic.pack(fill=tk.X, pady=(2, 4))
+
+        self.var_video_periodic_enabled = tk.BooleanVar(
+            value=bool(self.config.get("video_periodic_switch_enabled", False))
+        )
+        tk.Checkbutton(
+            vid_row_periodic,
+            text="Tự đổi video ngẫu nhiên khi đang LIVE sau (phút):",
+            variable=self.var_video_periodic_enabled,
+            bg="#1b1e2b",
+            fg="#00f2ea",
+            selectcolor="#262a3b",
+            activebackground="#1b1e2b",
+            activeforeground="#00f2ea",
+            font=("Segoe UI", 9, "bold"),
+            command=self._save_config_from_ui,
+        ).pack(side=tk.LEFT, padx=(0, 4))
+
+        self.var_video_periodic_min = tk.StringVar(value=str(self.config.get("video_periodic_interval_min", 40)))
+        tk.Entry(
+            vid_row_periodic,
+            textvariable=self.var_video_periodic_min,
+            width=5,
+            bg="#262a3b",
+            fg="#fff",
+            insertbackground="#fff",
+            relief=tk.FLAT,
+        ).pack(side=tk.LEFT, padx=(2, 12), ipady=2)
+
+        self.lbl_video_next_switch = tk.Label(
+            vid_row_periodic,
+            text="",
+            bg="#1b1e2b",
+            fg="#ffb800",
+            font=("Segoe UI", 9, "bold"),
+            anchor="w",
+        )
+        self.lbl_video_next_switch.pack(side=tk.LEFT, fill=tk.X, expand=True)
+
+        vid_row3 = ttk.Frame(card_video, style="Card.TFrame")
+        vid_row3.pack(fill=tk.X, pady=(2, 0))
+        self.lbl_video_summary = tk.Label(
+            vid_row3,
+            text="🎬 Kho video: Chưa chọn thư mục",
+            bg="#1b1e2b",
+            fg="#9ea4b8",
+            font=("Segoe UI", 9),
+            anchor="w",
+        )
+        self.lbl_video_summary.pack(side=tk.LEFT, fill=tk.X, expand=True)
+
+        # 5. Event Logs Card (inside Tab 1)
+        card_logs = ttk.Frame(tab_video_logs, style="Card.TFrame", padding=12)
+        card_logs.pack(fill=tk.BOTH, expand=True, pady=(2, 0))
+
+        log_header = ttk.Frame(card_logs, style="Card.TFrame")
+        log_header.pack(fill=tk.X)
+        ttk.Label(log_header, text="5. Nhật ký Hoạt động & Lịch sử Tự động Phát lại (events.jsonl)", style="Section.TLabel").pack(side=tk.LEFT)
+        tk.Button(
+            log_header,
+            text="Xóa nhật ký",
+            command=self._clear_event_logs,
+            bg="#2d3246",
+            fg="#ffffff",
+            relief=tk.FLAT,
+            padx=8,
+            font=("Segoe UI", 8),
+        ).pack(side=tk.RIGHT)
+
+        self.log_box = scrolledtext.ScrolledText(
+            card_logs,
+            bg="#0e1017",
+            fg="#d0d6e8",
+            font=("Consolas", 9),
+            relief=tk.FLAT,
+            height=8,
+        )
+        self.log_box.pack(fill=tk.BOTH, expand=True, pady=(6, 0))
+
+        # Tab 2: Auto-Chat Interaction Card
+        card_chat = ttk.Frame(tab_chat, style="Card.TFrame", padding=12)
+        card_chat.pack(fill=tk.BOTH, expand=True, pady=(6, 0))
+
+        ttk.Label(
+            card_chat,
+            text="Tương Tác Chat Tự Động (Chào mở màn khi LIVE + Nhắn ngẫu nhiên 2–6 phút + Giả lập gõ chữ người thật)",
+            style="Section.TLabel",
+        ).pack(anchor=tk.W)
+
+        chat_row1 = ttk.Frame(card_chat, style="Card.TFrame")
+        chat_row1.pack(fill=tk.X, pady=(6, 4))
+
+        self.var_chat_enabled = tk.BooleanVar(value=bool(self.config.get("auto_chat_enabled", False)))
+        tk.Checkbutton(
+            chat_row1,
+            text="Bật tương tác Chat tự động khi đang LIVE",
+            variable=self.var_chat_enabled,
+            bg="#1b1e2b",
+            fg="#00e676",
+            selectcolor="#262a3b",
+            activebackground="#1b1e2b",
+            activeforeground="#00e676",
+            font=("Segoe UI", 10, "bold"),
+            command=self._save_config_from_ui,
+        ).pack(side=tk.LEFT, padx=(0, 14))
+
+        self.var_chat_greeting_enabled = tk.BooleanVar(value=bool(self.config.get("auto_chat_greeting_enabled", True)))
+        tk.Checkbutton(
+            chat_row1,
+            text="Tự nhắn chào mở màn khi bắt đầu LIVE",
+            variable=self.var_chat_greeting_enabled,
+            bg="#1b1e2b",
+            fg="#e8eaf0",
+            selectcolor="#262a3b",
+            activebackground="#1b1e2b",
+            command=self._save_config_from_ui,
+        ).pack(side=tk.LEFT, padx=(0, 14))
+
+        self.var_chat_human_typing = tk.BooleanVar(value=bool(self.config.get("auto_chat_human_typing", True)))
+        tk.Checkbutton(
+            chat_row1,
+            text="Giả lập gõ chữ người thật",
+            variable=self.var_chat_human_typing,
+            bg="#1b1e2b",
+            fg="#00f2ea",
+            selectcolor="#262a3b",
+            activebackground="#1b1e2b",
+            command=self._save_config_from_ui,
+        ).pack(side=tk.LEFT)
+
+        chat_row2 = ttk.Frame(card_chat, style="Card.TFrame")
+        chat_row2.pack(fill=tk.X, pady=4)
+
+        ttk.Label(chat_row2, text="Câu chào mở màn (cách nhau dấu phẩy):").pack(side=tk.LEFT)
+        saved_greets = self.config.get("auto_chat_greetings") or ["Hi", "Hello"]
+        self.var_chat_greetings = tk.StringVar(value=", ".join(saved_greets))
+        tk.Entry(
+            chat_row2,
+            textvariable=self.var_chat_greetings,
+            width=26,
+            bg="#262a3b",
+            fg="#fff",
+            insertbackground="#fff",
+            relief=tk.FLAT,
+        ).pack(side=tk.LEFT, padx=(6, 16), ipady=2)
+
+        ttk.Label(chat_row2, text="Chu kỳ ngẫu nhiên (phút): Từ").pack(side=tk.LEFT)
+        min_min_val = round(float(self.config.get("auto_chat_interval_min_sec", 120)) / 60.0, 2)
+        max_min_val = round(float(self.config.get("auto_chat_interval_max_sec", 360)) / 60.0, 2)
+        min_min_str = str(int(min_min_val)) if float(min_min_val).is_integer() else str(min_min_val)
+        max_min_str = str(int(max_min_val)) if float(max_min_val).is_integer() else str(max_min_val)
+        self.var_chat_min_min = tk.StringVar(value=min_min_str)
+        tk.Entry(
+            chat_row2,
+            textvariable=self.var_chat_min_min,
+            width=5,
+            bg="#262a3b",
+            fg="#fff",
+            insertbackground="#fff",
+            relief=tk.FLAT,
+        ).pack(side=tk.LEFT, padx=4, ipady=2)
+
+        ttk.Label(chat_row2, text="đến").pack(side=tk.LEFT)
+        self.var_chat_max_min = tk.StringVar(value=max_min_str)
+        tk.Entry(
+            chat_row2,
+            textvariable=self.var_chat_max_min,
+            width=5,
+            bg="#262a3b",
+            fg="#fff",
+            insertbackground="#fff",
+            relief=tk.FLAT,
+        ).pack(side=tk.LEFT, padx=4, ipady=2)
+        ttk.Label(chat_row2, text="phút").pack(side=tk.LEFT)
+
+        chat_list_header = ttk.Frame(card_chat, style="Card.TFrame")
+        chat_list_header.pack(fill=tk.X, pady=(6, 2))
+        ttk.Label(
+            chat_list_header,
+            text="Danh sách Comment ngẫu nhiên (nhập mỗi dòng 1 câu — tự chọn ngẫu nhiên không lặp):",
+        ).pack(side=tk.LEFT)
+        saved_msgs = self.config.get("auto_chat_messages") or []
+        self.lbl_chat_msg_count = tk.Label(
+            chat_list_header,
+            text=f"Đang có: {len(saved_msgs)} câu",
+            bg="#1b1e2b",
+            fg="#00f2ea",
+            font=("Segoe UI", 9, "bold"),
+        )
+        self.lbl_chat_msg_count.pack(side=tk.RIGHT)
+
+        self.txt_chat_messages = scrolledtext.ScrolledText(
+            card_chat,
+            bg="#0e1017",
+            fg="#e8eaf0",
+            insertbackground="#ffffff",
+            font=("Segoe UI", 9),
+            relief=tk.FLAT,
+            height=8,
+        )
+        self.txt_chat_messages.pack(fill=tk.BOTH, expand=True, pady=(2, 6))
+        if saved_msgs:
+            self.txt_chat_messages.insert("1.0", "\n".join(saved_msgs))
+
+        chat_action_row = ttk.Frame(card_chat, style="Card.TFrame")
+        chat_action_row.pack(fill=tk.X)
+
+        tk.Button(
+            chat_action_row,
+            text="💾 Lưu Cấu Hình & Danh Sách Chat",
+            command=self._save_config_from_ui,
+            bg="#00b0ff",
+            fg="#ffffff",
+            relief=tk.FLAT,
+            padx=12,
+            pady=4,
+            cursor="hand2",
+            font=("Segoe UI", 9, "bold"),
+        ).pack(side=tk.LEFT, padx=(0, 8))
+
+        tk.Button(
+            chat_action_row,
+            text="💬 Gửi Test Chat Ngay",
+            command=self._on_send_test_chat_click,
+            bg="#7c4dff",
+            fg="#ffffff",
+            relief=tk.FLAT,
+            padx=12,
+            pady=4,
+            cursor="hand2",
+            font=("Segoe UI", 9, "bold"),
+        ).pack(side=tk.LEFT, padx=(0, 12))
+
+        self.lbl_chat_status = tk.Label(
+            chat_action_row,
+            text="💬 Đã gửi: 0 tin | Đang chờ LIVE...",
+            bg="#1b1e2b",
+            fg="#9ea4b8",
+            font=("Segoe UI", 9),
+            anchor="w",
+        )
+        self.lbl_chat_status.pack(side=tk.LEFT, fill=tk.X, expand=True)
+
+    def _choose_custom_dir(self):
+        chosen = filedialog.askdirectory(title="Chọn thư mục cài đặt TikTok LIVE Studio")
+        if not chosen:
+            return
+        self.config["custom_install_dir"] = chosen
+        self._save_config_from_ui()
+        self.studio_info = discover_tiktok_studio_paths(extra_search_roots=[Path(chosen)])
+        self.path_var.set(str(self.studio_info.get("install_dir") or chosen))
+        self._refresh_hook_status_ui()
+
+    def _refresh_hook_status_ui(self):
+        extra_roots = [Path(self.config["custom_install_dir"])] if self.config.get("custom_install_dir") else None
+        self.studio_info = discover_tiktok_studio_paths(extra_search_roots=extra_roots)
+        preloads = self.studio_info.get("preload_files") or []
+        ver = self.studio_info.get("current_version") or "?"
+        if not preloads:
+            self.hook_status_label.configure(
+                text="❌ Chưa tìm thấy file preload của TikTok LIVE Studio (Hãy bấm Chọn thư mục...)",
+                fg="#ff3b5c",
+            )
+            return
+
+        hooked = [p for p in preloads if check_hook_status(p)]
+        if len(hooked) == len(preloads):
+            self.hook_status_label.configure(
+                text=f"✅ ĐÃ KÍCH HOẠT HOOK (Phiên bản {ver} | {len(hooked)}/{len(preloads)} bản)",
+                fg="#00e676",
+            )
+        elif hooked:
+            self.hook_status_label.configure(
+                text=f"⚠️ Đã kích hoạt {len(hooked)}/{len(preloads)} phiên bản (Bấm Kích hoạt để cập nhật đủ)",
+                fg="#ffb800",
+            )
+        else:
+            self.hook_status_label.configure(
+                text=f"⚠️ CHƯA KÍCH HOẠT HOOK (Phiên bản {ver}) -> Hãy bấm 'Kích hoạt / Cập nhật Hook'",
+                fg="#ffb800",
+            )
+
+    def _on_install_hook_click(self):
+        self._save_config_from_ui()
+        preloads = self.studio_info.get("preload_files") or []
+        if not preloads:
+            messagebox.showerror("Lỗi", "Không tìm thấy thư mục cài đặt TikTok LIVE Studio!")
+            return
+
+        needs_admin = False
+        errors = []
+        for pr in preloads:
+            res = install_hook_to_preload(pr, HOOK_JS_PATH, self.ipc_dir)
+            if not res.get("success"):
+                if res.get("needs_admin"):
+                    needs_admin = True
+                errors.append(res.get("error", "Lỗi không xác định"))
+
+        if needs_admin:
+            if messagebox.askyesno(
+                "Yêu cầu quyền Administrator (UAC)",
+                "Thư mục C:\\Program Files yêu cầu quyền Administrator để gắn Hook.\nBạn có muốn cấp quyền Admin ngay bây giờ không?",
+            ):
+                run_elevated_hook_action(Path(__file__).resolve(), "install", preloads)
+                time.sleep(1.5)
+                self._refresh_hook_status_ui()
+            return
+
+        if errors:
+            messagebox.showerror("Lỗi gắn Hook", "\n".join(errors))
+            return
+
+        append_event_log(self.ipc_dir, "HOOK_INSTALL", f"Đã kích hoạt Hook thành công vào {len(preloads)} phiên bản.", {})
+        self._refresh_hook_status_ui()
+
+        if is_tiktok_studio_running():
+            if messagebox.askyesno(
+                "Khởi động lại TikTok LIVE Studio",
+                "Đã gắn Hook thành công!\n\nTikTok LIVE Studio đang mở sẵn nên cần khởi động lại 1 lần để nạp Hook.\nBạn có muốn khởi động lại TikTok LIVE Studio ngay không?",
+            ):
+                self._perform_restart_studio()
+        else:
+            messagebox.showinfo("Thành công", "Đã kích hoạt Hook thành công! Hãy mở TikTok LIVE Studio để bắt đầu sử dụng.")
+
+    def _on_uninstall_hook_click(self):
+        preloads = self.studio_info.get("preload_files") or []
+        if not preloads:
+            return
+        needs_admin = False
+        for pr in preloads:
+            res = uninstall_hook_from_preload(pr)
+            if not res.get("success") and res.get("needs_admin"):
+                needs_admin = True
+        if needs_admin:
+            run_elevated_hook_action(Path(__file__).resolve(), "uninstall", preloads)
+            time.sleep(1.5)
+        append_event_log(self.ipc_dir, "HOOK_UNINSTALL", "Đã gỡ Hook và khôi phục file gốc.", {})
+        self._refresh_hook_status_ui()
+        messagebox.showinfo("Đã khôi phục gốc", "Đã gỡ Hook và khôi phục nguyên trạng TikTok LIVE Studio.")
+
+    def _perform_restart_studio(self):
+        exe = self.studio_info.get("exe_path")
+        res = restart_tiktok_studio(exe)
+        if res.get("success"):
+            append_event_log(self.ipc_dir, "STUDIO_RESTART", "Đã khởi động lại TikTok LIVE Studio.", {})
+        elif res.get("needs_admin"):
+            run_elevated_hook_action(
+                Path(__file__).resolve(),
+                "restart",
+                self.studio_info.get("preload_files") or [],
+                exe_path=exe,
+            )
+            append_event_log(self.ipc_dir, "STUDIO_RESTART", "Đã gửi lệnh khởi động lại TikTok LIVE Studio với quyền Admin (UAC).", {})
+        else:
+            messagebox.showerror("Lỗi khởi động lại", res.get("error", "Không thể khởi động lại TikTok LIVE Studio."))
+
+    def _on_restart_studio_click(self):
+        if messagebox.askyesno("Xác nhận", "Bạn có muốn đóng và mở lại TikTok LIVE Studio ngay không?"):
+            self._perform_restart_studio()
+
+    def _on_test_restart_click(self):
+        self._save_config_from_ui()
+        cd = self.config.get("cooldown_min_sec", 30)
+        self.watcher.issue_command("TEST_RESTART", {"reason": "Bấm nút Test trên Bảng điều khiển"})
+        append_event_log(
+            self.ipc_dir,
+            "USER_TEST",
+            f"Đã gửi lệnh Test: Tắt LIVE ngay -> Nghỉ {cd}s -> Tự động Phát LIVE lại.",
+            {},
+        )
+
+    def _discover_preloads_for_watcher(self):
+        extra_roots = [Path(self.config["custom_install_dir"])] if self.config.get("custom_install_dir") else None
+        self.studio_info = discover_tiktok_studio_paths(extra_search_roots=extra_roots)
+        return self.studio_info.get("preload_files") or []
+
+    def _toggle_tg_token_visibility(self):
+        self._tg_token_visible = not self._tg_token_visible
+        self.entry_tg_token.configure(show="" if self._tg_token_visible else "*")
+
+    def _on_test_telegram_click(self):
+        self._save_config_from_ui()
+        token = self.config.get("telegram_bot_token", "")
+        chat_id = self.config.get("telegram_chat_id", "")
+        machine = self.config.get("machine_name", "PC-LIVE")
+
+        def _worker():
+            res = send_telegram_alert(
+                token,
+                chat_id,
+                machine,
+                "KIỂM TRA KẾT NỐI TELEGRAM",
+                "Tool Auto-Restart TikTok LIVE Studio đã kết nối Telegram thành công!",
+            )
+
+            def _notify():
+                if res.get("success"):
+                    messagebox.showinfo("Telegram OK", "Đã gửi tin nhắn Test về Telegram thành công!")
+                else:
+                    messagebox.showerror("Lỗi Telegram", f"Không gửi được: {res.get('error')}")
+
+            self.root.after(0, _notify)
+
+        threading.Thread(target=_worker, daemon=True).start()
+
+    def _choose_video_library_dir(self):
+        chosen = filedialog.askdirectory(title="Chọn thư mục Kho Video LIVE")
+        if not chosen:
+            return
+        self.var_video_dir.set(chosen)
+        self._save_config_from_ui()
+        self._refresh_video_summary_ui()
+
+    def _on_switch_video_now_click(self):
+        self._save_config_from_ui()
+        lib_dir = self.config.get("video_library_dir", "")
+        res = pick_next_video(lib_dir, self.video_state_path)
+        if not res.get("success"):
+            messagebox.showwarning("Kho Video", res.get("error", "Không thể chọn video tiếp theo"))
+            return
+        self.watcher.issue_command(
+            "SWITCH_VIDEO",
+            {
+                "video_path": res["video_path"],
+                "video_name": res["video_name"],
+                "source_name": self.config.get("video_source_name", ""),
+                "played_count": res["played_count"],
+                "total_count": res["total_count"],
+                "cycle_reset": res["cycle_reset"],
+            },
+        )
+        append_event_log(
+            self.ipc_dir,
+            "USER_SWITCH_VIDEO",
+            f"Đã gửi lệnh đổi sang video: {res['video_name']} ({res['played_count']}/{res['total_count']})",
+            {},
+        )
+        self._refresh_video_summary_ui()
+
+    def _refresh_video_summary_ui(self, state: dict | None = None):
+        lib_dir = self.config.get("video_library_dir", "").strip()
+        if not lib_dir:
+            self.lbl_video_summary.configure(
+                text="🎬 Kho video: Chưa chọn thư mục (Bấm 'Chọn kho...' để chọn thư mục chứa các video LIVE)",
+                fg="#9ea4b8",
+            )
+            return
+        summary = get_library_summary(lib_dir, self.video_state_path)
+        if not summary.get("valid_dir"):
+            self.lbl_video_summary.configure(text=f"❌ Thư mục kho không tồn tại: {lib_dir}", fg="#ff3b5c")
+            return
+        total = summary["total_count"]
+        played = summary["played_count"]
+        cur_name = (state or {}).get("current_video_name") or summary["current_video_name"] or "Chưa đổi"
+        err_msg = (state or {}).get("last_video_switch_error") or ""
+        if total == 0:
+            self.lbl_video_summary.configure(
+                text="⚠️ Thư mục kho chưa có file video nào (.mp4, .mkv, .mov, .webm, .flv, .avi)",
+                fg="#ffb800",
+            )
+        elif err_msg:
+            self.lbl_video_summary.configure(
+                text=f"🎬 Kho: {total} video | Vòng này: {played}/{total} | ⚠️ {err_msg}",
+                fg="#ffb800",
+            )
+        else:
+            self.lbl_video_summary.configure(
+                text=f"🎬 Kho: {total} video | Đã phát vòng này: {played}/{total} | Đang dùng: {cur_name}",
+                fg="#00e676" if self.config.get("video_rotation_enabled") else "#d0d6e8",
+            )
+
+    def _on_send_test_chat_click(self):
+        self._save_config_from_ui()
+        self.watcher.issue_command("SEND_TEST_CHAT", {"text": ""})
+        append_event_log(
+            self.ipc_dir,
+            "USER_TEST_CHAT",
+            "Đã gửi lệnh Test Chat (giả lập gõ chữ và gửi 1 câu ngẫu nhiên vào khung Chat LIVE).",
+            {},
+        )
+
+    def _save_config_from_ui(self):
+        try:
+            cd_min = max(5, int(self.var_cooldown_min.get().strip()))
+        except ValueError:
+            cd_min = 30
+        try:
+            cd_max = max(cd_min, int(self.var_cooldown_max.get().strip()))
+        except ValueError:
+            cd_max = cd_min + 10
+        try:
+            max_hr = max(0, int(self.var_max_hour.get().strip()))
+        except ValueError:
+            max_hr = 5
+
+        try:
+            vid_periodic_min = max(1, int(self.var_video_periodic_min.get().strip()))
+        except ValueError:
+            vid_periodic_min = 40
+
+        greetings = parse_greeting_list(self.var_chat_greetings.get())
+        chat_messages = parse_comment_lines(self.txt_chat_messages.get("1.0", tk.END))
+        chat_min_sec, chat_max_sec = sanitize_chat_intervals(
+            self.var_chat_min_min.get(),
+            self.var_chat_max_min.get(),
+        )
+
+        self.config.update(
+            {
+                "enabled": bool(self.var_enabled.get()),
+                "cooldown_min_sec": cd_min,
+                "cooldown_max_sec": cd_max,
+                "use_jitter": bool(self.var_use_jitter.get()),
+                "max_restarts_per_hour": max_hr,
+                "filter_mode": self.var_filter_mode.get(),
+                "auto_rehook": bool(self.var_auto_rehook.get()),
+                "disable_allow_gifts_before_live": bool(self.var_disable_allow_gifts.get()),
+                "enable_auto_post_before_live": bool(self.var_enable_auto_post.get()),
+                "machine_name": self.var_machine.get().strip() or "PC-LIVE",
+                "telegram_bot_token": self.var_tg_token.get().strip(),
+                "telegram_chat_id": self.var_tg_chat.get().strip(),
+                "video_rotation_enabled": bool(self.var_video_enabled.get()),
+                "video_library_dir": self.var_video_dir.get().strip(),
+                "video_source_name": self.var_video_source_name.get().strip(),
+                "video_periodic_switch_enabled": bool(self.var_video_periodic_enabled.get()),
+                "video_periodic_interval_min": vid_periodic_min,
+                "auto_chat_enabled": bool(self.var_chat_enabled.get()),
+                "auto_chat_greeting_enabled": bool(self.var_chat_greeting_enabled.get()),
+                "auto_chat_greetings": greetings,
+                "auto_chat_interval_min_sec": chat_min_sec,
+                "auto_chat_interval_max_sec": chat_max_sec,
+                "auto_chat_messages": chat_messages,
+                "auto_chat_human_typing": bool(self.var_chat_human_typing.get()),
+            }
+        )
+        atomic_write_json(self.config_path, self.config)
+        self.lbl_chat_msg_count.configure(text=f"Đang có: {len(chat_messages)} câu")
+        self._refresh_video_summary_ui()
+
+    def _clear_event_logs(self):
+        ev_file = self.ipc_dir / "events.jsonl"
+        try:
+            if ev_file.exists():
+                ev_file.write_text("", encoding="utf-8")
+            self.log_box.delete("1.0", tk.END)
+            self._last_event_sig = None
+        except OSError:
+            pass
+
+    def _reset_update_button(self):
+        ver = self.local_version_info.get("version", "2.3.0")
+        if self._latest_update_info and self._latest_update_info.get("update_available"):
+            rver = self._latest_update_info.get("remote_version", "")
+            self.btn_update.configure(
+                text=f"⬆️ Cập nhật v{rver}!",
+                bg="#ff9100",
+                fg="#12141c",
+                state=tk.NORMAL,
+            )
+        else:
+            self.btn_update.configure(
+                text=f"⬆️ Kiểm tra Update (v{ver})",
+                bg="#2d3246",
+                fg="#00f2ea",
+                state=tk.NORMAL,
+            )
+
+    def _check_update_background(self):
+        if self._update_busy:
+            return
+
+        def _worker():
+            res = check_for_update(BASE_DIR, timeout=8)
+            if res.get("update_available"):
+                def _on_found():
+                    self._latest_update_info = res
+                    if not self._update_busy:
+                        self._reset_update_button()
+                try:
+                    self.root.after(0, _on_found)
+                except Exception:
+                    pass
+
+        threading.Thread(target=_worker, daemon=True).start()
+
+    def _on_check_update_click(self):
+        if self._update_busy:
+            return
+        if self._latest_update_info and self._latest_update_info.get("update_available"):
+            self._prompt_and_apply_update(self._latest_update_info)
+            return
+
+        self._update_busy = True
+        self.btn_update.configure(text="⏳ Đang kiểm tra...", state=tk.DISABLED)
+
+        def _worker():
+            res = check_for_update(BASE_DIR, timeout=10)
+
+            def _finish():
+                self._update_busy = False
+                status = res.get("status")
+                if status == "update_available":
+                    self._latest_update_info = res
+                    self._reset_update_button()
+                    self._prompt_and_apply_update(res)
+                elif status == "up_to_date":
+                    self._latest_update_info = None
+                    self._reset_update_button()
+                    messagebox.showinfo(
+                        "Đã là bản mới nhất",
+                        f"Bạn đang dùng phiên bản mới nhất (v{res.get('local_version')}).",
+                    )
+                elif status == "unconfigured":
+                    self._reset_update_button()
+                    messagebox.showinfo(
+                        "Chưa cấu hình nguồn Update (GitHub)",
+                        "Để bật tự động Update cho mọi máy:\n\n"
+                        "1. Tạo 1 repository Public trên GitHub và đẩy code tool lên.\n"
+                        "2. Mở file version.json trong thư mục tool và điền:\n"
+                        '   "github_repo": "ten-github/ten-repo"\n'
+                        "3. Khi cần ra bản mới, tăng số \"version\" trong version.json rồi push lên GitHub.\n"
+                        "   Máy bạn bè bấm nút Update là tự tải & cài bản mới ngay!",
+                    )
+                else:
+                    self._reset_update_button()
+                    messagebox.showerror(
+                        "Lỗi kiểm tra Update",
+                        res.get("error") or "Không thể kiểm tra cập nhật lúc này.",
+                    )
+
+            try:
+                self.root.after(0, _finish)
+            except Exception:
+                pass
+
+        threading.Thread(target=_worker, daemon=True).start()
+
+    def _prompt_and_apply_update(self, info: dict):
+        local_v = info.get("local_version", self.local_version_info.get("version", ""))
+        remote_v = info.get("remote_version", "")
+        changelog = info.get("changelog", "") or "Cải thiện độ ổn định và tính năng mới."
+        confirm = messagebox.askyesno(
+            f"Có bản cập nhật mới v{remote_v}",
+            f"Phiên bản hiện tại: v{local_v}\n"
+            f"Phiên bản mới nhất: v{remote_v}\n\n"
+            f"Nội dung cập nhật:\n{changelog}\n\n"
+            "Toàn bộ cấu hình, kho video và câu chat của bạn sẽ được GIỮ NGUYÊN 100%.\n"
+            "Bạn có muốn tải và cập nhật ngay bây giờ không?",
+        )
+        if not confirm:
+            return
+
+        self._update_busy = True
+        self.btn_update.configure(text="⏳ Đang tải bản mới...", state=tk.DISABLED)
+
+        def _worker():
+            res = download_and_apply_update(BASE_DIR, info.get("zip_url", ""), timeout=30)
+
+            def _done():
+                self._update_busy = False
+                if not res.get("success"):
+                    self._reset_update_button()
+                    messagebox.showerror(
+                        "Cập nhật thất bại",
+                        res.get("error") or "Không thể áp dụng bản cập nhật.",
+                    )
+                    return
+
+                new_v = res.get("new_version", remote_v)
+                append_event_log(
+                    self.ipc_dir,
+                    "UPDATE",
+                    f"Đã cập nhật Tool từ v{local_v} lên v{new_v} ({len(res.get('updated_files') or [])} file).",
+                )
+                hook_note = (
+                    "\n\n⚠️ Lưu ý: Bản cập nhật có thay đổi file Hook.\n"
+                    "Sau khi Tool tự mở lại, hãy bấm nút '✅ Kích hoạt / Cập nhật Hook' "
+                    "rồi khởi động lại TikTok LIVE Studio để áp dụng Hook mới."
+                    if res.get("hook_changed")
+                    else ""
+                )
+                messagebox.showinfo(
+                    "Cập nhật thành công!",
+                    f"Đã cập nhật thành công lên v{new_v}!{hook_note}\n\nTool sẽ tự khởi động lại ngay bây giờ.",
+                )
+                self._restart_self_after_update()
+
+            try:
+                self.root.after(0, _done)
+            except Exception:
+                pass
+
+        threading.Thread(target=_worker, daemon=True).start()
+
+    def _restart_self_after_update(self):
+        try:
+            subprocess.Popen(
+                [sys.executable, str(Path(__file__).resolve())],
+                cwd=str(BASE_DIR),
+                close_fds=True,
+            )
+        except Exception as exc:
+            messagebox.showwarning(
+                "Tự mở lại thất bại",
+                f"Đã cập nhật xong nhưng không tự mở lại được ({exc}).\nHãy chạy lại Chay_Tool_Auto_Restart.bat.",
+            )
+            self._reset_update_button()
+            return
+        try:
+            self.root.destroy()
+        except Exception:
+            os._exit(0)
+
+    def _poll_loop(self):
+        try:
+            state = self.watcher.poll_once(self.config, self.studio_info.get("preload_files"))
+            status = state.get("status", "IDLE")
+            label_text, color = STATUS_LABELS_VI.get(status, (f"Trạng thái: {status}", "#00f2ea"))
+            reason = state.get("last_violation_reason", "")
+            if status in ("WAITING_COOLDOWN", "STOPPING"):
+                rem = state.get("countdown_remaining", 0)
+                label_text = f"⏳ ĐANG NGHỈ CHỜ PHÁT LẠI: Còn {rem} giây... ({reason})"
+            elif status in ("PAUSED_BREAKER", "PAUSED_FATAL") and reason:
+                label_text = f"{label_text} — {reason}"
+
+            self.state_banner.configure(text=label_text, fg=color)
+            self.lbl_countdown.configure(text=f"⏱ Đếm ngược: {state.get('countdown_remaining', 0)}s")
+            self.lbl_restarts.configure(
+                text=f"🔁 Tổng lần phát lại: {state.get('restart_count_total', 0)} (Trong 1h qua: {state.get('restarts_last_hour', 0)})"
+            )
+
+            last_ts = state.get("last_updated_ts", 0)
+            age_sec = (time.time() * 1000 - last_ts) / 1000.0 if last_ts else 9999
+            if age_sec < 6:
+                self.lbl_heartbeat.configure(text="💓 Tín hiệu Hook: ĐANG KẾT NỐI TỐT", fg="#00e676")
+            else:
+                now_sec = time.time()
+                if now_sec - self._last_proc_check_ts >= 5.0:
+                    self._last_proc_check_ts = now_sec
+                    self._last_studio_running = is_tiktok_studio_running()
+                if self._last_studio_running:
+                    self.lbl_heartbeat.configure(
+                        text="⚠️ TikTok LIVE Studio đang mở nhưng chưa nạp Hook (Hãy bấm Khởi động lại App)",
+                        fg="#ffb800",
+                    )
+                else:
+                    self.lbl_heartbeat.configure(text="⚪ TikTok LIVE Studio đang tắt", fg="#9ea4b8")
+
+            now_vid_ts = time.time()
+            if now_vid_ts - self._last_video_summary_ts >= 3.0:
+                self._last_video_summary_ts = now_vid_ts
+                self._refresh_video_summary_ui(state)
+
+            next_vid_ts = state.get("next_video_switch_at_ts", 0) or 0
+            if next_vid_ts > 0 and status == "LIVE":
+                rem_vid = max(0, int((next_vid_ts - time.time() * 1000) / 1000))
+                mins_r, secs_r = divmod(rem_vid, 60)
+                self.lbl_video_next_switch.configure(text=f"⏱ Đổi video kế tiếp: {mins_r}p {secs_r:02d}s", fg="#ffb800")
+            elif self.config.get("video_periodic_switch_enabled"):
+                self.lbl_video_next_switch.configure(text="⏱ Đang chờ lên LIVE để đếm chu kỳ đổi video...", fg="#9ea4b8")
+            else:
+                self.lbl_video_next_switch.configure(text="", fg="#9ea4b8")
+
+            # Update Auto-Chat live status
+            chat_cnt = state.get("chat_sent_count", 0)
+            last_chat = state.get("last_chat_text", "")
+            chat_err = state.get("last_chat_error", "")
+            next_at = state.get("next_chat_at_ts", 0) or 0
+            rem_chat = max(0, int((next_at - time.time() * 1000) / 1000)) if next_at else 0
+            if chat_err:
+                self.lbl_chat_status.configure(
+                    text=f"💬 Đã gửi: {chat_cnt} tin | ⚠️ {chat_err}",
+                    fg="#ffb800",
+                )
+            elif rem_chat > 0:
+                short_last = (last_chat[:26] + "…") if len(last_chat) > 26 else (last_chat or "Chưa gửi")
+                self.lbl_chat_status.configure(
+                    text=f"💬 Đã gửi: {chat_cnt} tin | Gần nhất: \"{short_last}\" | Lượt tới: ~{rem_chat}s",
+                    fg="#00e676",
+                )
+            else:
+                self.lbl_chat_status.configure(
+                    text=f"💬 Đã gửi: {chat_cnt} tin | {'Đang chờ lên LIVE...' if self.config.get('auto_chat_enabled') else 'Đang tắt'}",
+                    fg="#9ea4b8",
+                )
+
+            events = read_recent_events(self.ipc_dir, limit=120)
+            ev_sig = compute_events_signature(events)
+            if ev_sig != self._last_event_sig:
+                self._last_event_sig = ev_sig
+                self.log_box.delete("1.0", tk.END)
+                for ev in events:
+                    line = f"[{ev.get('time_str', '')}] [{ev.get('type', 'INFO')}] {ev.get('message', '')}\n"
+                    self.log_box.insert(tk.END, line)
+                self.log_box.see(tk.END)
+        except Exception:
+            pass
+
+        self.root.after(1000, self._poll_loop)
+
+
+def main():
+    parser = argparse.ArgumentParser(description="TikTok LIVE Studio Auto-Restart Tool")
+    parser.add_argument("--elevated-action", choices=["install", "uninstall", "restart"], help="Internal UAC elevated hook action")
+    parser.add_argument("--preloads", type=str, default="", help="Pipe-separated preload paths")
+    parser.add_argument("--exe-path", type=str, default="", help="Path to TikTok LIVE Studio Launcher/exe")
+    parser.add_argument("--install-now", action="store_true", help="Install hook immediately via CLI")
+    args = parser.parse_args()
+
+    if args.elevated_action:
+        ipc_dir = get_ipc_dir()
+        if args.elevated_action in ("install", "uninstall") and args.preloads:
+            for raw_p in args.preloads.split("|"):
+                if not raw_p.strip():
+                    continue
+                p = Path(raw_p.strip())
+                if not p.exists():
+                    continue
+                if args.elevated_action == "install":
+                    install_hook_to_preload(p, HOOK_JS_PATH, ipc_dir)
+                else:
+                    uninstall_hook_from_preload(p)
+        elif args.elevated_action == "restart":
+            exe_target = Path(args.exe_path) if args.exe_path else discover_tiktok_studio_paths().get("exe_path")
+            restart_tiktok_studio(exe_target)
+        return
+
+    if args.install_now:
+        ipc_dir = get_ipc_dir()
+        cfg_path = ipc_dir / "config.json"
+        if not cfg_path.exists():
+            atomic_write_json(cfg_path, default_config())
+        info = discover_tiktok_studio_paths()
+        for pr in info.get("preload_files") or []:
+            res = install_hook_to_preload(pr, HOOK_JS_PATH, ipc_dir)
+            print("Install result:", res)
+        return
+
+    root = tk.Tk()
+    TikTokAutoRestartApp(root)
+    root.mainloop()
+
+
+if __name__ == "__main__":
+    main()

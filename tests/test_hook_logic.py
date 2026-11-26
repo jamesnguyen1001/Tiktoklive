@@ -1,0 +1,656 @@
+import subprocess
+import unittest
+from pathlib import Path
+
+
+class TestHookLogic(unittest.TestCase):
+    def test_classifier_and_state_machine_in_js(self):
+        script = r"""
+        const hook = require('./hook/auto_restart_hook.js');
+
+        // 1. Recovery scene 21 -> IGNORE
+        const r1 = hook.classifyPerceptionPayload({
+            punishInfo: { punishTypeId: 70, punishReason: 'unoriginal' },
+            dialog: { scene: 21, title: { defaultPattern: 'Phiên LIVE đã được khôi phục' } }
+        }, 'strict_restriction');
+        if (r1.category !== 'IGNORE') throw new Error('Expected IGNORE for scene 21, got ' + JSON.stringify(r1));
+
+        // 2. Unoriginal content / Viewer limit (PunishTypeId 70 or 3) -> RESTART
+        const r2 = hook.classifyPerceptionPayload({
+            punishInfo: { punishTypeId: 70, punishType: 'viewer_limit', punishReason: 'unoriginal_content' },
+            dialog: { scene: 1, title: { defaultPattern: 'Phiên LIVE đã bị hạn chế hiển thị' } }
+        }, 'strict_restriction');
+        if (r2.category !== 'RESTART') throw new Error('Expected RESTART for viewer limit, got ' + JSON.stringify(r2));
+
+        // 3. Captcha or Room Ban -> FATAL
+        const r3 = hook.classifyPerceptionPayload({
+            punishInfo: { punishTypeId: 1, punishReason: 'captcha' },
+            dialog: { scene: 0 }
+        }, 'strict_restriction');
+        if (r3.category !== 'FATAL') throw new Error('Expected FATAL for captcha, got ' + JSON.stringify(r3));
+
+        // 4. DOM Text classification
+        const d1 = hook.classifyDomText('Phiên LIVE của bạn không đủ điều kiện để được đề xuất và bị hạn chế trong kết quả tìm kiếm do phiên LIVE chứa nội dung sao chép hoặc không phải nguyên tác.', 'strict_restriction');
+        if (d1.category !== 'RESTART') throw new Error('Expected RESTART for unoriginal Vietnamese text, got ' + JSON.stringify(d1));
+
+        const d2 = hook.classifyDomText('Khả năng hiển thị phiên LIVE của bạn đã được khôi phục sau khi thời gian hạn chế kết thúc.', 'strict_restriction');
+        if (d2.category !== 'IGNORE') throw new Error('Expected IGNORE for restored Vietnamese text, got ' + JSON.stringify(d2));
+
+        // 5. State Machine & Circuit Breaker test
+        let stoppedCount = 0;
+        let startedCount = 0;
+        const engine = new hook.AutoRestartEngine({
+            config: {
+                enabled: true,
+                cooldown_min_sec: 30,
+                cooldown_max_sec: 30,
+                use_jitter: false,
+                filter_mode: 'strict_restriction',
+                max_restarts_per_hour: 2,
+                min_live_duration_sec: 60
+            },
+            isLiveFn: () => engine._mockLive,
+            stopLiveFn: () => { stoppedCount++; engine._mockLive = false; },
+            startLiveFn: () => { startedCount++; engine._mockLive = true; },
+            onStateChange: () => {}
+        });
+
+        engine._mockLive = true;
+        engine.syncLiveStatus(true);
+        if (engine.state !== 'LIVE') throw new Error('Expected state LIVE, got ' + engine.state);
+
+        // User manual stop -> should go to IDLE, NOT WAITING_COOLDOWN
+        engine._mockLive = false;
+        engine.syncLiveStatus(false);
+        if (engine.state !== 'IDLE') throw new Error('Manual stop should transition LIVE -> IDLE, got ' + engine.state);
+
+        // Go live again, then trigger restriction #1
+        engine._mockLive = true;
+        engine.syncLiveStatus(true);
+        engine.liveStartedAt = Date.now() - 120000; // lived 2 mins
+        engine.triggerRestriction('Unoriginal content #1', false);
+        if (engine.state !== 'WAITING_COOLDOWN' && engine.state !== 'STOPPING') {
+            throw new Error('Expected STOPPING/WAITING_COOLDOWN after restriction, got ' + engine.state);
+        }
+        if (engine.countdownRemaining !== 30) throw new Error('Expected 30s countdown, got ' + engine.countdownRemaining);
+
+        // Trigger restriction #2 and #3 to trip Circuit Breaker (max_restarts_per_hour = 2)
+        engine.restartTimestamps = [Date.now() - 10000, Date.now() - 5000];
+        engine.lastTriggerTs = 0; // simulate next session after 5s debounce window
+        engine.state = 'LIVE';
+        engine._mockLive = true;
+        engine.triggerRestriction('Unoriginal content #3', false);
+        if (engine.state !== 'PAUSED_BREAKER') throw new Error('Expected PAUSED_BREAKER, got ' + engine.state);
+        engine.cancelCooldown(); // cleanup any running interval so node exits cleanly
+
+        // 6. Non-main window guard check
+        if (typeof hook.isMainStudioWindow !== 'function') {
+            throw new Error('Expected isMainStudioWindow helper to be exported');
+        }
+        if (hook.isMainStudioWindow(['--windowInjectedParams={"winName":"serviceWindow"}'], 'file:///index.html') !== false) {
+            throw new Error('Expected serviceWindow to be rejected by isMainStudioWindow');
+        }
+        if (hook.isMainStudioWindow(['--windowInjectedParams={"winName":"main"}'], 'file:///index.html') !== true) {
+            throw new Error('Expected main window to be accepted by isMainStudioWindow');
+        }
+
+        // 7. Single-trigger PubSub check: performStartLive / performStopLive must NEVER publish both MAIN_PROCESS and WIN_POPUP
+        const hookSource = require('fs').readFileSync('./hook/auto_restart_hook.js', 'utf8');
+        if (hookSource.includes('WIN_POPUP.START_STREAM') || hookSource.includes('WIN_POPUP.STOP_STREAM')) {
+            throw new Error('Hook must not publish both MAIN_PROCESS and WIN_POPUP stream events (causes duplicate Go LIVE calls)');
+        }
+
+        console.log('ALL_JS_TESTS_PASSED');
+        """
+        res = subprocess.run(["node", "-e", script], capture_output=True, text=True)
+        self.assertIn("ALL_JS_TESTS_PASSED", res.stdout, f"JS test failed: {res.stderr}\n{res.stdout}")
+
+    def test_p0_zero_circuit_breaker_and_nr_token_and_ignored_ts(self):
+        script = r"""
+        const hook = require('./hook/auto_restart_hook.js');
+
+        // P0-1: max_restarts_per_hour === 0 must disable circuit breaker (not fallback to 5)
+        const engine0 = new hook.AutoRestartEngine({
+            config: {
+                enabled: true,
+                cooldown_min_sec: 10,
+                cooldown_max_sec: 10,
+                use_jitter: false,
+                filter_mode: 'strict_restriction',
+                max_restarts_per_hour: 0,
+                min_live_duration_sec: 60
+            },
+            isLiveFn: () => true,
+            stopLiveFn: () => {},
+            startLiveFn: () => {},
+            onStateChange: () => {}
+        });
+        engine0.state = 'LIVE';
+        engine0.liveStartedAt = Date.now() - 5000;
+        engine0.consecutiveShortStreams = 5;
+        engine0.restartTimestamps = Array.from({ length: 10 }, () => Date.now() - 1000);
+        const triggered = engine0.triggerRestriction('Restriction when breaker disabled', false);
+        if (!triggered || engine0.state === 'PAUSED_BREAKER') {
+            throw new Error('Expected max_restarts_per_hour=0 to disable breaker, got state=' + engine0.state);
+        }
+        engine0.cancelCooldown();
+
+        // P0-2: "nr" matching must NOT false-positive on substrings like "unrelated" or "unresponsive"
+        const fp1 = hook.classifyPerceptionPayload({
+            punishInfo: { punishTypeId: 99, punishType: 'unrelated_notice', punishReason: 'unresponsive_widget' },
+            dialog: { scene: 1 }
+        }, 'strict_restriction');
+        if (fp1.category !== 'IGNORE') {
+            throw new Error('Expected IGNORE for unrelated/unresponsive containing "nr" substring, got ' + JSON.stringify(fp1));
+        }
+        // Genuine "nr" tokens must still trigger RESTART
+        const tp1 = hook.classifyPerceptionPayload({
+            punishInfo: { punishTypeId: 99, punishType: 'nr', punishReason: '' },
+            dialog: { scene: 1 }
+        }, 'strict_restriction');
+        if (tp1.category !== 'RESTART') {
+            throw new Error('Expected RESTART for exact punishType "nr", got ' + JSON.stringify(tp1));
+        }
+        const tp2 = hook.classifyPerceptionPayload({
+            punishInfo: { punishTypeId: 99, punishType: '', punishReason: 'punish_nr_content' },
+            dialog: { scene: 1 }
+        }, 'strict_restriction');
+        if (tp2.category !== 'RESTART') {
+            throw new Error('Expected RESTART for delimited token "punish_nr_content", got ' + JSON.stringify(tp2));
+        }
+
+        // P0-3: AutoRestartEngine records last_ignored_perception_ts in state snapshot for Layer 3 coordination
+        if (typeof engine0.recordIgnoredPerception !== 'function') {
+            throw new Error('Expected engine.recordIgnoredPerception method to exist');
+        }
+        engine0.recordIgnoredPerception('scene_restored_or_appeal_success:21');
+        const snap = engine0.getStateSnapshot();
+        if (!snap.last_ignored_perception_ts || snap.last_ignored_perception_ts <= 0) {
+            throw new Error('Expected last_ignored_perception_ts > 0 in snapshot, got ' + JSON.stringify(snap));
+        }
+
+        console.log('P0_JS_TESTS_PASSED');
+        """
+        res = subprocess.run(["node", "-e", script], capture_output=True, text=True)
+        self.assertIn("P0_JS_TESTS_PASSED", res.stdout, f"P0 JS test failed: {res.stderr}\n{res.stdout}")
+
+    def test_p1_throttled_observer_and_config_dedup(self):
+        script = r"""
+        const fs = require('fs');
+        const hook = require('./hook/auto_restart_hook.js');
+
+        // P1-1: createThrottledRunner coalesces rapid bursts
+        if (typeof hook.createThrottledRunner !== 'function') {
+            throw new Error('Expected createThrottledRunner helper to be exported');
+        }
+        let calls = 0;
+        const runner = hook.createThrottledRunner(() => { calls++; }, 40);
+        for (let i = 0; i < 10; i++) runner.trigger();
+        if (calls > 1) {
+            throw new Error('Expected rapid triggers to be throttled immediately, got calls=' + calls);
+        }
+
+        setTimeout(() => {
+            if (calls < 1 || calls > 2) {
+                throw new Error('Expected 1-2 throttled calls after window, got calls=' + calls);
+            }
+            runner.cancel();
+
+            // P1-2: updateConfig skips redundant _emitState when config values are unchanged
+            let emitCount = 0;
+            const engine = new hook.AutoRestartEngine({
+                config: { enabled: true, cooldown_min_sec: 30 },
+                onStateChange: () => { emitCount++; }
+            });
+            engine.updateConfig({ enabled: true, cooldown_min_sec: 30 });
+            if (emitCount !== 0) {
+                throw new Error('Expected 0 state emissions for identical config, got ' + emitCount);
+            }
+            engine.updateConfig({ enabled: false, cooldown_min_sec: 30 });
+            if (emitCount !== 1) {
+                throw new Error('Expected 1 state emission when config changes, got ' + emitCount);
+            }
+
+            // P1-3: Hook source uses mtimeMs check for config polling and prefers textContent over innerText
+            const src = fs.readFileSync('./hook/auto_restart_hook.js', 'utf8');
+            if (!src.includes('mtimeMs')) {
+                throw new Error('Expected preload config poller to check file mtimeMs before posting SYNC_CONFIG');
+            }
+            if (!src.includes('node.textContent || node.innerText')) {
+                throw new Error('Expected scanDomForViolations to prefer node.textContent over node.innerText');
+            }
+
+            console.log('P1_JS_TESTS_PASSED');
+        }, 80);
+        """
+        res = subprocess.run(["node", "-e", script], capture_output=True, text=True)
+        self.assertIn("P1_JS_TESTS_PASSED", res.stdout, f"P1 JS test failed: {res.stderr}\n{res.stdout}")
+
+    def test_p2_cancel_clears_action_timers_and_resets_retry_count(self):
+        script = r"""
+        const fs = require('fs');
+        const hook = require('./hook/auto_restart_hook.js');
+
+        let cancelActionsCalled = 0;
+        const engine = new hook.AutoRestartEngine({
+            config: { enabled: true, cooldown_min_sec: 10 },
+            isLiveFn: () => false,
+            stopLiveFn: () => {},
+            startLiveFn: () => {},
+            cancelActionsFn: () => { cancelActionsCalled++; },
+            onStateChange: () => {}
+        });
+        engine.startRetryCount = 2;
+        engine.cancelCooldown();
+        if (engine.startRetryCount !== 0) {
+            throw new Error('Expected cancelCooldown to reset startRetryCount to 0, got ' + engine.startRetryCount);
+        }
+        if (cancelActionsCalled < 1) {
+            throw new Error('Expected cancelCooldown to invoke cancelActionsFn to clear fallback timers');
+        }
+
+        // Verify Main World tracks & clears fallback timers
+        const src = fs.readFileSync('./hook/auto_restart_hook.js', 'utf8');
+        if (!src.includes('clearActionFallbackTimers')) {
+            throw new Error('Expected Main World script to track and clear fallback action timers');
+        }
+
+        // Verify GUI has token masking and combobox auto-save
+        const guiSrc = fs.readFileSync('./tiktok_auto_restart.py', 'utf8');
+        if (!guiSrc.includes('show="*"')) {
+            throw new Error('Expected Telegram Bot Token Entry to mask characters with show="*"');
+        }
+        if (!guiSrc.includes('<<ComboboxSelected>>')) {
+            throw new Error('Expected filter_mode Combobox to bind <<ComboboxSelected>> for auto-save');
+        }
+
+        console.log('P2_JS_TESTS_PASSED');
+        """
+        res = subprocess.run(["node", "-e", script], capture_output=True, text=True)
+        self.assertIn("P2_JS_TESTS_PASSED", res.stdout, f"P2 JS test failed: {res.stderr}\n{res.stdout}")
+
+    def test_strict_main_window_whitelist_rejects_all_secondary_html_windows(self):
+        script = r"""
+        const hook = require('./hook/auto_restart_hook.js');
+        const emptyArgv = ['--windowInjectedParams={}'];
+
+        // Real main window URL MUST be accepted
+        const mainUrl = 'file:///C:/Program%20Files/TikTok%20LIVE%20Studio/1.40.2/resources/app/html/main/index.html';
+        if (hook.isMainStudioWindow(emptyArgv, mainUrl) !== true) {
+            throw new Error('Expected html/main/index.html to be accepted');
+        }
+
+        // All secondary HTML windows in TikTok LIVE Studio 1.40.2 MUST be rejected
+        const secondaryUrls = [
+            'file:///C:/Program%20Files/TikTok%20LIVE%20Studio/1.40.2/resources/app/html/preview/index.html',
+            'file:///C:/Program%20Files/TikTok%20LIVE%20Studio/1.40.2/resources/app/html/previewNew/index.html',
+            'file:///C:/Program%20Files/TikTok%20LIVE%20Studio/1.40.2/resources/app/html/notification/index.html',
+            'file:///C:/Program%20Files/TikTok%20LIVE%20Studio/1.40.2/resources/app/html/vibePanelFloat/index.html',
+            'file:///C:/Program%20Files/TikTok%20LIVE%20Studio/1.40.2/resources/app/html/anchorTask/index.html',
+            'file:///C:/Program%20Files/TikTok%20LIVE%20Studio/1.40.2/resources/app/html/general/index.html',
+            'file:///C:/Program%20Files/TikTok%20LIVE%20Studio/1.40.2/resources/app/html/mainTransition/index.html',
+            'file:///C:/Program%20Files/TikTok%20LIVE%20Studio/1.40.2/resources/app/html/serviceWindow/index.html',
+            'about:blank'
+        ];
+        for (const u of secondaryUrls) {
+            if (hook.isMainStudioWindow(emptyArgv, u) !== false) {
+                throw new Error('Expected secondary window URL to be rejected: ' + u);
+            }
+        }
+
+        console.log('MAIN_WINDOW_WHITELIST_PASSED');
+        """
+        res = subprocess.run(["node", "-e", script], capture_output=True, text=True)
+        self.assertIn("MAIN_WINDOW_WHITELIST_PASSED", res.stdout, f"Whitelist test failed: {res.stderr}\n{res.stdout}")
+
+    def test_video_rotation_helpers_and_engine_hook(self):
+        script = r"""
+        const hook = require('./hook/auto_restart_hook.js');
+
+        // 1. selectNextVideoFromList: shuffle-bag without repeat + cycle reset avoids last video
+        if (typeof hook.selectNextVideoFromList !== 'function') {
+            throw new Error('Expected selectNextVideoFromList to be exported');
+        }
+        const files = ['D:\\Kho\\v1.mp4', 'D:\\Kho\\v2.mp4', 'D:\\Kho\\v3.mp4'];
+        let st = { library_dir: 'D:\\Kho', played_files: [], current_video: '' };
+        const picked = [];
+        let seq = 0;
+        const detRand = () => { seq += 1; return ((seq * 0.37) % 1); };
+        for (let i = 0; i < 3; i++) {
+            const r = hook.selectNextVideoFromList(files, st, detRand);
+            if (!r.success) throw new Error('Expected success on pick ' + i);
+            picked.push(r.video_path);
+            st = r.next_state;
+        }
+        if (new Set(picked).size !== 3) {
+            throw new Error('Expected 3 distinct videos in cycle 1, got ' + JSON.stringify(picked));
+        }
+        const r4 = hook.selectNextVideoFromList(files, st, detRand);
+        if (!r4.success || !r4.cycle_reset || r4.video_path === picked[2]) {
+            throw new Error('Expected cycle reset avoiding last video, got ' + JSON.stringify(r4));
+        }
+
+        // 2. findTargetMediaSource
+        if (typeof hook.findTargetMediaSource !== 'function') {
+            throw new Error('Expected findTargetMediaSource to be exported');
+        }
+        const scenes = {
+            scene_1: {
+                data: {
+                    cam1: { id: 'cam1', name: 'Camera', type: 'camera', payload: { visible: true } },
+                    vid1: { id: 'vid1', name: 'Video Nen', type: 'media', payload: { visible: false, file: 'D:\\a.mp4' } },
+                    vid2: { id: 'vid2', name: 'Video Chinh', type: 'media', payload: { visible: true, file: 'D:\\b.mp4' } }
+                }
+            }
+        };
+        const autoTarget = hook.findTargetMediaSource(scenes, 'scene_1', '');
+        if (!autoTarget || autoTarget.id !== 'vid2') {
+            throw new Error('Expected visible media source vid2, got ' + JSON.stringify(autoTarget));
+        }
+        const namedTarget = hook.findTargetMediaSource(scenes, 'scene_1', 'video nen');
+        if (!namedTarget || namedTarget.id !== 'vid1') {
+            throw new Error('Expected case-insensitive named match vid1, got ' + JSON.stringify(namedTarget));
+        }
+
+        // 3. AutoRestartEngine schedules requestSwitchVideoFn during cooldown when enabled and cancels cleanly
+        let switchCalls = 0;
+        const engine = new hook.AutoRestartEngine({
+            config: { enabled: true, cooldown_min_sec: 5, video_rotation_enabled: true },
+            isLiveFn: () => true,
+            stopLiveFn: () => {},
+            startLiveFn: () => {},
+            requestSwitchVideoFn: () => { switchCalls++; },
+            videoSwitchDelayMs: 30,
+            onStateChange: () => {}
+        });
+        engine.state = 'LIVE';
+        engine.liveStartedAt = Date.now() - 120000;
+        engine.triggerRestriction('Test video switch', true);
+        setTimeout(() => {
+            if (switchCalls !== 1) {
+                throw new Error('Expected requestSwitchVideoFn to run once during cooldown, got ' + switchCalls);
+            }
+            engine.setVideoSwitchResult('v2.mp4', '');
+            const snap = engine.getStateSnapshot();
+            if (snap.current_video_name !== 'v2.mp4') {
+                throw new Error('Expected current_video_name=v2.mp4 in snapshot, got ' + JSON.stringify(snap));
+            }
+            engine.cancelCooldown();
+            console.log('VIDEO_ROTATION_JS_PASSED');
+        }, 80);
+        """
+        res = subprocess.run(["node", "-e", script], capture_output=True, text=True)
+        self.assertIn("VIDEO_ROTATION_JS_PASSED", res.stdout, f"Video rotation JS test failed: {res.stderr}\n{res.stdout}")
+
+    def test_module2_auto_chat_engine_and_human_typing(self):
+        script = r"""
+        const hook = require('./hook/auto_restart_hook.js');
+
+        // 1. computeHumanTypingDelayMs scales with text length & clamps to [600, 7000]
+        if (typeof hook.computeHumanTypingDelayMs !== 'function') {
+            throw new Error('Expected computeHumanTypingDelayMs to be exported');
+        }
+        const shortDelay = hook.computeHumanTypingDelayMs('Hi', () => 0.5);
+        const longDelay = hook.computeHumanTypingDelayMs('Chào cả nhà, thả tim và follow kênh giúp mình với nhé!', () => 0.5);
+        const hugeDelay = hook.computeHumanTypingDelayMs('x'.repeat(500), () => 0.9);
+        if (!(shortDelay >= 600 && longDelay > shortDelay && hugeDelay <= 7000)) {
+            throw new Error(`Invalid typing delays: short=${shortDelay}, long=${longDelay}, huge=${hugeDelay}`);
+        }
+
+        // 2. pickNextChatMessage shuffle-bag without immediate repeat
+        if (typeof hook.pickNextChatMessage !== 'function') {
+            throw new Error('Expected pickNextChatMessage to be exported');
+        }
+        const msgs = ['Cau 1', 'Cau 2', 'Cau 3'];
+        let used = [];
+        let last = '';
+        const picked = [];
+        let seq = 0;
+        const detRand = () => { seq++; return (seq * 0.41) % 1; };
+        for (let i = 0; i < 3; i++) {
+            const r = hook.pickNextChatMessage(msgs, used, last, detRand);
+            picked.push(r.text);
+            used = r.nextUsed;
+            last = r.text;
+        }
+        if (new Set(picked).size !== 3) {
+            throw new Error('Expected 3 distinct messages in cycle 1, got ' + JSON.stringify(picked));
+        }
+        const r4 = hook.pickNextChatMessage(msgs, used, last, detRand);
+        if (r4.text === picked[2]) {
+            throw new Error('Cycle 2 must not immediately repeat last message of cycle 1');
+        }
+
+        // 3. AutoChatEngine: greets on LIVE start, schedules periodic comments, aborts on stop
+        if (typeof hook.AutoChatEngine !== 'function') {
+            throw new Error('Expected AutoChatEngine to be exported');
+        }
+        const sentLog = [];
+        const chatEngine = new hook.AutoChatEngine({
+            config: {
+                auto_chat_enabled: true,
+                auto_chat_greeting_enabled: true,
+                auto_chat_greetings: ['Hi', 'Hello'],
+                auto_chat_interval_min_sec: 120,
+                auto_chat_interval_max_sec: 360,
+                auto_chat_messages: ['Thả tim giúp mình nha', 'Follow kênh nhé'],
+                auto_chat_human_typing: true
+            },
+            greetingDelayOverrideMs: 25,
+            periodicDelayOverrideMs: 40,
+            sendChatFn: async (text, meta) => {
+                sentLog.push({ text, kind: meta.kind, aborted: meta.abortSignal.aborted });
+                return { success: true };
+            }
+        });
+
+        chatEngine.onLiveStateChange(true);
+        setTimeout(() => {
+            if (sentLog.length < 2) {
+                throw new Error('Expected greeting + at least 1 periodic comment, got ' + JSON.stringify(sentLog));
+            }
+            if (sentLog[0].kind !== 'greeting' || !['Hi', 'Hello'].includes(sentLog[0].text)) {
+                throw new Error('Expected first message to be Hi/Hello greeting, got ' + JSON.stringify(sentLog[0]));
+            }
+            if (sentLog[1].kind !== 'periodic') {
+                throw new Error('Expected second message to be periodic comment, got ' + JSON.stringify(sentLog[1]));
+            }
+            const countBeforeStop = sentLog.length;
+            chatEngine.onLiveStateChange(false);
+            const snapAfterStop = chatEngine.getSnapshot();
+            if (snapAfterStop.next_chat_at_ts !== 0) {
+                throw new Error('Expected next_chat_at_ts === 0 after LIVE stops');
+            }
+            setTimeout(() => {
+                if (sentLog.length !== countBeforeStop) {
+                    throw new Error('Expected NO messages sent after LIVE stopped');
+                }
+                console.log('AUTO_CHAT_JS_PASSED');
+            }, 90);
+        }, 120);
+        """
+        res = subprocess.run(["node", "-e", script], capture_output=True, text=True)
+        self.assertIn("AUTO_CHAT_JS_PASSED", res.stdout, f"AutoChat JS test failed: {res.stderr}\n{res.stdout}")
+
+    def test_periodic_40min_live_video_switch_without_stopping_live(self):
+        script = r"""
+        const hook = require('./hook/auto_restart_hook.js');
+
+        let switchCalls = 0;
+        let stopCalls = 0;
+        const engine = new hook.AutoRestartEngine({
+            config: {
+                enabled: true,
+                video_rotation_enabled: false,
+                video_periodic_switch_enabled: true,
+                video_periodic_interval_min: 40
+            },
+            isLiveFn: () => engine._mockLive,
+            stopLiveFn: () => { stopCalls++; },
+            startLiveFn: () => {},
+            requestSwitchVideoFn: () => { switchCalls++; },
+            periodicVideoIntervalOverrideMs: 45,
+            onStateChange: () => {}
+        });
+
+        engine._mockLive = true;
+        engine.syncLiveStatus(true);
+        const snapLive = engine.getStateSnapshot();
+        if (!snapLive.next_video_switch_at_ts || snapLive.next_video_switch_at_ts <= 0) {
+            throw new Error('Expected next_video_switch_at_ts > 0 while LIVE with periodic switch enabled');
+        }
+
+        setTimeout(() => {
+            if (switchCalls < 2) {
+                throw new Error('Expected at least 2 periodic video switches while LIVE, got ' + switchCalls);
+            }
+            if (stopCalls !== 0) {
+                throw new Error('Periodic video switch must NOT stop LIVE, got stopCalls=' + stopCalls);
+            }
+            if (engine.state !== 'LIVE') {
+                throw new Error('Expected engine to remain LIVE, got ' + engine.state);
+            }
+
+            // Stopping LIVE must cancel periodic switch timer immediately
+            const countBeforeStop = switchCalls;
+            engine._mockLive = false;
+            engine.syncLiveStatus(false);
+            if (engine.getStateSnapshot().next_video_switch_at_ts !== 0) {
+                throw new Error('Expected next_video_switch_at_ts === 0 after LIVE stops');
+            }
+            setTimeout(() => {
+                if (switchCalls !== countBeforeStop) {
+                    throw new Error('Expected no periodic video switches after LIVE stops');
+                }
+                console.log('PERIODIC_VIDEO_SWITCH_PASSED');
+            }, 90);
+        }, 125);
+        """
+        res = subprocess.run(["node", "-e", script], capture_output=True, text=True)
+        self.assertIn("PERIODIC_VIDEO_SWITCH_PASSED", res.stdout, f"Periodic video switch JS test failed: {res.stderr}\n{res.stdout}")
+
+    def test_disable_allow_gifts_before_start_live_and_in_idle(self):
+        script = r"""
+        const fs = require('fs');
+        const hook = require('./hook/auto_restart_hook.js');
+
+        const events = [];
+        const engine = new hook.AutoRestartEngine({
+            config: {
+                enabled: true,
+                cooldown_min_sec: 5,
+                disable_allow_gifts_before_live: true
+            },
+            isLiveFn: () => false,
+            stopLiveFn: () => { events.push('STOP'); },
+            startLiveFn: () => { events.push('START'); },
+            disableAllowGiftsFn: () => { events.push('DISABLE_GIFTS'); },
+            onStateChange: () => {}
+        });
+
+        // 1. Directly execute start live -> MUST call disableAllowGiftsFn BEFORE startLiveFn!
+        engine._executeStartLive(true);
+        engine.cancelCooldown();
+        const dIdx = events.indexOf('DISABLE_GIFTS');
+        const sIdx = events.indexOf('START');
+        if (dIdx === -1 || sIdx === -1 || dIdx > sIdx) {
+            throw new Error('Expected DISABLE_GIFTS before START, got ' + JSON.stringify(events));
+        }
+
+        // 2. When disabled in config -> must NOT call disableAllowGiftsFn
+        const eventsOff = [];
+        const engineOff = new hook.AutoRestartEngine({
+            config: {
+                enabled: true,
+                disable_allow_gifts_before_live: false
+            },
+            isLiveFn: () => false,
+            startLiveFn: () => { eventsOff.push('START'); },
+            disableAllowGiftsFn: () => { eventsOff.push('DISABLE_GIFTS'); },
+            onStateChange: () => {}
+        });
+        engineOff._executeStartLive(true);
+        engineOff.cancelCooldown();
+        if (eventsOff.includes('DISABLE_GIFTS')) {
+            throw new Error('Expected DISABLE_GIFTS not called when disabled, got ' + JSON.stringify(eventsOff));
+        }
+
+        // 3. Verify Main World uses service.room.updateGiftAuth(2)
+        const src = fs.readFileSync('./hook/auto_restart_hook.js', 'utf8');
+        if (!src.includes('updateGiftAuth(2)')) {
+            throw new Error('Expected hook Main World to call updateGiftAuth(2)');
+        }
+
+        // 4. Verify enableAutoPostFn runs before START when enabled and skips when disabled
+        const evAutoPost = [];
+        const engAP = new hook.AutoRestartEngine({
+            config: { enabled: true, enable_auto_post_before_live: true },
+            isLiveFn: () => false,
+            startLiveFn: () => { evAutoPost.push('START'); },
+            enableAutoPostFn: () => { evAutoPost.push('ENABLE_AUTO_POST'); },
+            onStateChange: () => {}
+        });
+        engAP._executeStartLive(true);
+        engAP.cancelCooldown();
+        if (evAutoPost.indexOf('ENABLE_AUTO_POST') === -1 || evAutoPost.indexOf('ENABLE_AUTO_POST') > evAutoPost.indexOf('START')) {
+            throw new Error('Expected ENABLE_AUTO_POST before START, got ' + JSON.stringify(evAutoPost));
+        }
+
+        const evAutoPostOff = [];
+        const engAPOff = new hook.AutoRestartEngine({
+            config: { enabled: true, enable_auto_post_before_live: false },
+            isLiveFn: () => false,
+            startLiveFn: () => { evAutoPostOff.push('START'); },
+            enableAutoPostFn: () => { evAutoPostOff.push('ENABLE_AUTO_POST'); },
+            onStateChange: () => {}
+        });
+        engAPOff._executeStartLive(true);
+        engAPOff.cancelCooldown();
+        if (evAutoPostOff.includes('ENABLE_AUTO_POST')) {
+            throw new Error('Expected ENABLE_AUTO_POST skipped when disabled, got ' + JSON.stringify(evAutoPostOff));
+        }
+
+        if (!src.includes('updateAutoPost(true)')) {
+            throw new Error('Expected hook Main World to call updateAutoPost(true)');
+        }
+
+        console.log('DISABLE_ALLOW_GIFTS_JS_PASSED');
+        """
+        res = subprocess.run(["node", "-e", script], capture_output=True, text=True)
+        self.assertIn("DISABLE_ALLOW_GIFTS_JS_PASSED", res.stdout, f"Allow Gifts JS test failed: {res.stderr}\n{res.stdout}")
+
+    def test_video_switch_uses_replace_source_and_chat_echoes_to_studio_im(self):
+        script = r"""
+        const fs = require('fs');
+        const src = fs.readFileSync('./hook/auto_restart_hook.js', 'utf8');
+
+        // 1. Video switch MUST call svc.source.replaceSource(..., { recordHistory: false }) because
+        //    TikTok LIVE Studio's MediaVisual.update() ignores payload.file and only replaceSource() reloads MediaSDK.
+        if (!src.includes('svc.source.replaceSource')) {
+            throw new Error('Expected switchMediaSourceVideo to call svc.source.replaceSource');
+        }
+        if (!src.includes('recordHistory: false')) {
+            throw new Error('Expected replaceSource to pass { recordHistory: false } options object');
+        }
+
+        // 2. After /webcast/room/chat/ returns status_code === 0, hook MUST dispatch svc.im.sendChatMessage
+        //    so the comment appears in TikTok LIVE Studio Chat panel and liveChatFloat window!
+        if (!src.includes('svc.im.sendChatMessage')) {
+            throw new Error('Expected sendLiveChatMessage to echo sent comment to svc.im.sendChatMessage');
+        }
+        if (!src.includes('WebcastChatMessage')) {
+            throw new Error('Expected local ChatMsg payload to include WebcastChatMessage method');
+        }
+
+        console.log('VIDEO_REPLACE_AND_CHAT_IM_PASSED');
+        """
+        res = subprocess.run(["node", "-e", script], capture_output=True, text=True)
+        self.assertIn(
+            "VIDEO_REPLACE_AND_CHAT_IM_PASSED",
+            res.stdout,
+            f"Regression test failed: {res.stderr}\n{res.stdout}",
+        )
+
+
+if __name__ == "__main__":
+    unittest.main()

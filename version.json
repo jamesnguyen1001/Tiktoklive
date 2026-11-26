@@ -1,0 +1,6 @@
+{
+  "version": "2.3.0",
+  "github_repo": "jamesnguyen1001/Tiktoklive",
+  "branch": "main",
+  "changelog": "v2.3.0: Kho Video tự đổi (replaceSource), Đổi video định kỳ, Auto-Chat giả lập gõ chữ người thật + hiện trên khung Chat, Tự tắt Allow Gifts & bật Auto-post, Tự tải môi trường & Tự động Update."
+}
