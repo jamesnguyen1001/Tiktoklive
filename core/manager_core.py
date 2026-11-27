@@ -57,7 +57,7 @@ def default_config() -> dict[str, Any]:
         "marquee_template": "✨ Welcome {user} for commenting!",
         "marquee_idle_text": "✨ Welcome to the LIVE! Drop a comment to see your name here ✨",
         "marquee_font_size": 26,
-        "marquee_speed_px": 95,
+        "marquee_speed_px": 65,
         "marquee_interleave_positive": True,
     }
 

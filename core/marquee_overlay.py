@@ -312,14 +312,22 @@ MARQUEE_HTML = """<!DOCTYPE html>
   }
   .track {
     display: inline-flex;
+    flex-wrap: nowrap;
     align-items: center;
     white-space: nowrap;
     will-change: transform;
   }
+  .slot {
+    flex: 0 0 auto;
+    display: inline-flex;
+    align-items: center;
+    padding-right: 48px;
+    margin: 0;
+    box-sizing: border-box;
+  }
   .item {
     display: inline-flex;
     align-items: center;
-    margin-right: 44px;
     font-weight: 700;
     letter-spacing: 0.2px;
     text-shadow: 0 2px 8px rgba(0, 0, 0, 0.95), 0 0 2px rgba(0, 0, 0, 1);
@@ -352,12 +360,14 @@ MARQUEE_HTML = """<!DOCTYPE html>
   const trackEl = document.getElementById('track');
   const viewportEl = document.getElementById('viewport');
 
-  let currentItems = [{ kind: 'idle', text: '✨ Welcome to the LIVE! Drop a comment to see your name here ✨' }];
-  let currentSig = '';
-  let speedPxPerSec = 95;
+  let cycleItems = [{ kind: 'idle', text: '✨ Welcome to the LIVE! Drop a comment to see your name here ✨' }];
+  let cycleIndex = 0;
+  let pendingNewQueue = [];
+  let seenKeys = new Set();
+  let seenOrder = [];
+  let speedPxPerSec = 65;
   let fontSizePx = 26;
   let offsetX = 0;
-  let singleLoopWidth = 0;
   let lastFrameTs = performance.now();
 
   function updateClock() {
@@ -368,27 +378,63 @@ MARQUEE_HTML = """<!DOCTYPE html>
   updateClock();
   setInterval(updateClock, 1000);
 
-  function buildTrackDom(items) {
-    trackEl.innerHTML = '';
-    const appendChunk = () => {
-      const frag = document.createDocumentFragment();
-      for (const it of items) {
-        const span = document.createElement('span');
-        span.className = 'item ' + (it.kind || 'welcome');
-        span.style.fontSize = fontSizePx + 'px';
-        span.textContent = it.text || '';
-        frag.appendChild(span);
-      }
-      return frag;
-    };
-    trackEl.appendChild(appendChunk());
-    singleLoopWidth = Math.max(trackEl.scrollWidth, viewportEl.clientWidth + 40);
-    // Repeat chunk until wider than 2x viewport for seamless infinite scroll
-    while (trackEl.scrollWidth < singleLoopWidth + viewportEl.clientWidth + 200) {
-      trackEl.appendChild(appendChunk());
+  function rememberKey(key) {
+    if (seenKeys.has(key)) return false;
+    seenKeys.add(key);
+    seenOrder.push(key);
+    if (seenOrder.length > 220) {
+      const oldest = seenOrder.shift();
+      seenKeys.delete(oldest);
     }
-    if (singleLoopWidth > 0) {
-      offsetX = offsetX % singleLoopWidth;
+    return true;
+  }
+
+  function dequeueNextItem() {
+    if (pendingNewQueue.length > 0) {
+      return pendingNewQueue.shift();
+    }
+    if (!cycleItems || cycleItems.length === 0) {
+      return { kind: 'idle', text: '✨ Welcome to the LIVE! Drop a comment to see your name here ✨' };
+    }
+    const item = cycleItems[cycleIndex % cycleItems.length];
+    cycleIndex = (cycleIndex + 1) % cycleItems.length;
+    return item;
+  }
+
+  function createSlotElement(it) {
+    const slot = document.createElement('span');
+    slot.className = 'slot';
+    const span = document.createElement('span');
+    span.className = 'item ' + (it.kind || 'welcome');
+    span.style.fontSize = fontSizePx + 'px';
+    span.textContent = it.text || '';
+    slot.appendChild(span);
+    return slot;
+  }
+
+  // Non-destructive conveyor-belt fill: ONLY appends off-screen at the right edge; NEVER clears visible items!
+  function ensureTrackFilled() {
+    const targetRightBuffer = Math.max(viewportEl.clientWidth, 640) + 360;
+    let added = 0;
+    while ((trackEl.scrollWidth - offsetX) < targetRightBuffer && added < 12) {
+      const nextIt = dequeueNextItem();
+      trackEl.appendChild(createSlotElement(nextIt));
+      added += 1;
+    }
+  }
+
+  function pruneExitedLeftSlots() {
+    let guard = 0;
+    while (trackEl.firstElementChild && guard < 10) {
+      const first = trackEl.firstElementChild;
+      const slotW = first.offsetWidth;
+      if (slotW > 0 && offsetX >= slotW) {
+        trackEl.removeChild(first);
+        offsetX -= slotW;
+        guard += 1;
+      } else {
+        break;
+      }
     }
   }
 
@@ -402,33 +448,47 @@ MARQUEE_HTML = """<!DOCTYPE html>
       } else {
         barEl.classList.remove('hidden');
       }
-      speedPxPerSec = Math.max(30, Math.min(260, Number(data.speed_px) || 95));
+      speedPxPerSec = Math.max(30, Math.min(260, Number(data.speed_px) || 65));
       fontSizePx = Math.max(16, Math.min(54, Number(data.font_size) || 26));
       barEl.style.height = Math.max(54, fontSizePx + 32) + 'px';
-      const items = Array.isArray(data.items) && data.items.length > 0 ? data.items : currentItems;
-      const sig = fontSizePx + '|' + JSON.stringify(items);
-      if (sig !== currentSig) {
-        currentSig = sig;
-        currentItems = items;
-        buildTrackDom(items);
+
+      const items = Array.isArray(data.items) && data.items.length > 0 ? data.items : null;
+      if (items) {
+        const hadOnlyIdle = cycleItems.length === 1 && cycleItems[0].kind === 'idle';
+        cycleItems = items;
+        if (cycleIndex >= cycleItems.length) {
+          cycleIndex = 0;
+        }
+        // Enqueue brand-new real comments smoothly at the right edge without interrupting current scroll!
+        for (const it of items) {
+          if (!it || it.kind === 'idle' || !it.text) continue;
+          const key = (it.kind || '') + '|' + it.text;
+          if (rememberKey(key)) {
+            pendingNewQueue.push(it);
+          }
+        }
+        if (pendingNewQueue.length > 30) {
+          pendingNewQueue = pendingNewQueue.slice(-30);
+        }
+        if (hadOnlyIdle && items[0].kind !== 'idle') {
+          cycleIndex = 0;
+        }
       }
+      ensureTrackFilled();
     } catch (_) {}
   }
 
   function animate(now) {
-    const dt = Math.min(0.1, (now - lastFrameTs) / 1000);
+    const dt = Math.min(0.08, Math.max(0, (now - lastFrameTs) / 1000));
     lastFrameTs = now;
-    if (singleLoopWidth > 0) {
-      offsetX += speedPxPerSec * dt;
-      if (offsetX >= singleLoopWidth) {
-        offsetX -= singleLoopWidth;
-      }
-      trackEl.style.transform = `translate3d(${-offsetX}px, 0, 0)`;
-    }
+    offsetX += speedPxPerSec * dt;
+    pruneExitedLeftSlots();
+    ensureTrackFilled();
+    trackEl.style.transform = `translate3d(${-offsetX}px, 0, 0)`;
     requestAnimationFrame(animate);
   }
 
-  buildTrackDom(currentItems);
+  ensureTrackFilled();
   pollMarqueeData();
   setInterval(pollMarqueeData, 2500);
   requestAnimationFrame(animate);
@@ -493,7 +553,7 @@ class MarqueeOverlayServer:
         return {
             "enabled": bool(cfg.get("marquee_enabled", True)),
             "font_size": int(cfg.get("marquee_font_size", 26) or 26),
-            "speed_px": int(cfg.get("marquee_speed_px", 95) or 95),
+            "speed_px": int(cfg.get("marquee_speed_px", 65) or 65),
             "filter_mode": mode,
             "items": items,
             "stats": {

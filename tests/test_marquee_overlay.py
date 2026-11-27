@@ -131,6 +131,19 @@ class TestMarqueeOverlay(unittest.TestCase):
         self.assertIn("Chữ Chạy LIVE", gui_src)
         self.assertIn("ADD_MARQUEE_SOURCE", gui_src)
 
+    def test_marquee_html_uses_non_destructive_conveyor_queue_never_wipes_mid_scroll(self):
+        from core.marquee_overlay import MARQUEE_HTML
+
+        # Must NEVER rebuild/wipe trackEl.innerHTML when new comments arrive mid-scroll!
+        self.assertNotIn("trackEl.innerHTML = ''", MARQUEE_HTML)
+        self.assertIn("pendingNewQueue", MARQUEE_HTML)
+        self.assertIn("removeChild", MARQUEE_HTML)
+        self.assertIn("ensureTrackFilled", MARQUEE_HTML)
+
+        # Default reading speed must be comfortable (<= 75 px/s)
+        cfg = default_config()
+        self.assertLessEqual(cfg["marquee_speed_px"], 75)
+
 
 if __name__ == "__main__":
     unittest.main()

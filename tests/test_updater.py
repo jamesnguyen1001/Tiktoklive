@@ -197,7 +197,26 @@ class TestUpdaterAndPackager(unittest.TestCase):
         gui_src = (Path(__file__).resolve().parent.parent / "tiktok_auto_restart.py").read_text(encoding="utf-8")
         self.assertNotIn("minsize(860, 760)", gui_src)
         self.assertIn("self.main_canvas", gui_src)
+        self.assertIn("self.h_scroll", gui_src)
+        self.assertIn("<<NotebookTabChanged>>", gui_src)
         self.assertIn("SetProcessDpiAwareness", gui_src)
+
+    def test_fetch_bytes_falls_back_to_windows_native_on_ssl_cert_error(self):
+        import ssl
+        import urllib.error
+        from unittest import mock
+        import core.updater as updater_mod
+
+        self.assertTrue(hasattr(updater_mod, "_fetch_bytes_windows_native"))
+        ssl_err = urllib.error.URLError(
+            ssl.SSLCertVerificationError(1, "[SSL: CERTIFICATE_VERIFY_FAILED] unable to get local issuer certificate")
+        )
+        with mock.patch("urllib.request.urlopen", side_effect=ssl_err), mock.patch.object(
+            updater_mod, "_fetch_bytes_windows_native", return_value=b'{"version":"2.3.2"}'
+        ) as native_mock:
+            data = updater_mod._fetch_bytes("https://raw.githubusercontent.com/u/r/main/version.json", timeout=5)
+            self.assertEqual(data, b'{"version":"2.3.2"}')
+            native_mock.assert_called_once()
 
 
 if __name__ == "__main__":

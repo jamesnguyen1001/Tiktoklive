@@ -13,8 +13,10 @@ import os
 import posixpath
 import re
 import shutil
+import ssl
 import subprocess
 import sys
+import tempfile
 import urllib.error
 import urllib.request
 import zipfile
@@ -253,6 +255,77 @@ def read_local_version(base_dir: Path) -> dict[str, Any]:
     return info
 
 
+def _is_ssl_cert_error(exc: BaseException) -> bool:
+    """Detect Python OpenSSL missing-issuer cert errors common on fresh Windows VMs."""
+    if isinstance(exc, ssl.SSLCertVerificationError):
+        return True
+    reason = getattr(exc, "reason", None)
+    if isinstance(reason, ssl.SSLCertVerificationError):
+        return True
+    msg = f"{exc} {reason or ''}"
+    return "CERTIFICATE_VERIFY_FAILED" in msg or "unable to get local issuer certificate" in msg.lower()
+
+
+def _fetch_bytes_windows_native(url: str, timeout: int = 15) -> bytes:
+    """Fetch HTTPS content via Windows native SChannel (curl.exe / .NET WebClient).
+
+    Unlike Python's OpenSSL on fresh Windows VMs, SChannel performs full TLS certificate
+    verification AND triggers Windows Automatic Root Certificate Update automatically.
+    """
+    creationflags = getattr(subprocess, "CREATE_NO_WINDOW", 0) if os.name == "nt" else 0
+    # 1. Try built-in Windows curl.exe (uses SChannel on Windows 10 1803+ / Windows 11)
+    curl_exe = shutil.which("curl.exe") or shutil.which("curl")
+    if curl_exe:
+        res = subprocess.run(
+            [
+                curl_exe,
+                "-fsSL",
+                "--max-time",
+                str(max(5, int(timeout))),
+                "-H",
+                f"User-Agent: {USER_AGENT}",
+                "-H",
+                "Cache-Control: no-cache",
+                url,
+            ],
+            capture_output=True,
+            timeout=max(10, int(timeout) + 5),
+            creationflags=creationflags,
+        )
+        if res.returncode == 0 and res.stdout:
+            return res.stdout
+
+    # 2. Fallback to PowerShell .NET WebClient (also uses SChannel with full TLS verification)
+    fd, tmp_name = tempfile.mkstemp(prefix="tt_upd_", suffix=".bin")
+    os.close(fd)
+    tmp_path = Path(tmp_name)
+    try:
+        safe_url = url.replace("'", "''")
+        safe_out = str(tmp_path).replace("'", "''")
+        ps_cmd = (
+            "[Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12; "
+            "$wc = New-Object Net.WebClient; "
+            f"$wc.Headers.Add('User-Agent', '{USER_AGENT}'); "
+            f"$wc.DownloadFile('{safe_url}', '{safe_out}')"
+        )
+        res_ps = subprocess.run(
+            ["powershell", "-NoProfile", "-ExecutionPolicy", "Bypass", "-Command", ps_cmd],
+            capture_output=True,
+            text=True,
+            timeout=max(15, int(timeout) + 10),
+            creationflags=creationflags,
+        )
+        if res_ps.returncode == 0 and tmp_path.exists() and tmp_path.stat().st_size > 0:
+            return tmp_path.read_bytes()
+        detail = (res_ps.stderr or res_ps.stdout or "").strip()
+        raise RuntimeError(f"Windows native HTTPS fetch failed: {detail or 'unknown error'}")
+    finally:
+        try:
+            tmp_path.unlink(missing_ok=True)
+        except OSError:
+            pass
+
+
 def _fetch_bytes(url: str, timeout: int = 15) -> bytes:
     req = urllib.request.Request(
         url,
@@ -262,8 +335,13 @@ def _fetch_bytes(url: str, timeout: int = 15) -> bytes:
             "Pragma": "no-cache",
         },
     )
-    with urllib.request.urlopen(req, timeout=timeout) as resp:
-        return resp.read()
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            return resp.read()
+    except Exception as exc:
+        if os.name == "nt" and url.lower().startswith("https://") and _is_ssl_cert_error(exc):
+            return _fetch_bytes_windows_native(url, timeout=timeout)
+        raise
 
 
 def check_for_update(

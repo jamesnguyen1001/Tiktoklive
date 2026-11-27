@@ -1,6 +1,6 @@
 {
-  "version": "2.3.4",
+  "version": "2.3.5",
   "github_repo": "jamesnguyen1001/Tiktoklive",
   "branch": "main",
-  "changelog": "v2.3.4: Cập nhật tính năng & sửa lỗi mới nhất."
+  "changelog": "v2.3.5: Sua loi SSL Update tren may ao moi (Windows SChannel), sua cuon doc+ngang day du tren laptop/VM, nang cap Chu Chay LIVE bang chuyen 0% giat."
 }

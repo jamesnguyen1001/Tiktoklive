@@ -213,9 +213,11 @@ class TikTokAutoRestartApp:
             )
             self.btn_publish_update.pack(side=tk.RIGHT, padx=(0, 8))
 
-        # Scrollable main body container so laptops (1366x768 / 125%-150% DPI) can shrink & scroll smoothly
+        # Scrollable main body container (vertical + auto horizontal) so laptops & VMs can ALWAYS scroll to every button
         body_outer = ttk.Frame(self.root, style="TFrame")
         body_outer.pack(fill=tk.BOTH, expand=True)
+        body_outer.grid_rowconfigure(0, weight=1)
+        body_outer.grid_columnconfigure(0, weight=1)
 
         self.main_canvas = tk.Canvas(
             body_outer,
@@ -223,10 +225,15 @@ class TikTokAutoRestartApp:
             highlightthickness=0,
             bd=0,
         )
-        v_scroll = ttk.Scrollbar(body_outer, orient=tk.VERTICAL, command=self.main_canvas.yview)
-        self.main_canvas.configure(yscrollcommand=v_scroll.set)
-        v_scroll.pack(side=tk.RIGHT, fill=tk.Y)
-        self.main_canvas.pack(side=tk.LEFT, fill=tk.BOTH, expand=True)
+        self.v_scroll = ttk.Scrollbar(body_outer, orient=tk.VERTICAL, command=self.main_canvas.yview)
+        self.h_scroll = ttk.Scrollbar(body_outer, orient=tk.HORIZONTAL, command=self.main_canvas.xview)
+        self.main_canvas.configure(
+            yscrollcommand=self.v_scroll.set,
+            xscrollcommand=self.h_scroll.set,
+        )
+        self.main_canvas.grid(row=0, column=0, sticky="nsew")
+        self.v_scroll.grid(row=0, column=1, sticky="ns")
+        self.h_scroll.grid(row=1, column=0, sticky="ew")
 
         self.content_frame = ttk.Frame(self.main_canvas, style="TFrame")
         self._canvas_window_id = self.main_canvas.create_window(
@@ -237,34 +244,56 @@ class TikTokAutoRestartApp:
 
         def _sync_scroll_layout(_event=None):
             try:
-                canvas_w = max(self.main_canvas.winfo_width(), 580)
-                canvas_h = self.main_canvas.winfo_height()
-                req_h = self.content_frame.winfo_reqheight()
-                self.main_canvas.itemconfigure(
-                    self._canvas_window_id,
-                    width=canvas_w,
-                    height=max(canvas_h, req_h),
-                )
-                self.main_canvas.configure(scrollregion=self.main_canvas.bbox("all"))
+                self.content_frame.update_idletasks()
+                canvas_w = max(self.main_canvas.winfo_width(), 1)
+                canvas_h = max(self.main_canvas.winfo_height(), 1)
+                req_w = max(self.content_frame.winfo_reqwidth(), 1)
+                req_h = max(self.content_frame.winfo_reqheight(), 1)
+                target_w = max(canvas_w, req_w)
+                target_h = max(canvas_h, req_h + 20)
+                # Do NOT hard-lock height on canvas window so content_frame always preserves true height!
+                self.main_canvas.itemconfigure(self._canvas_window_id, width=target_w)
+                self.main_canvas.configure(scrollregion=(0, 0, target_w, target_h))
+                if canvas_w > 10 and req_w > canvas_w + 4:
+                    self.h_scroll.grid(row=1, column=0, sticky="ew")
+                elif canvas_w > 10:
+                    self.h_scroll.grid_remove()
             except Exception:
                 pass
 
-        self.content_frame.bind("<Configure>", _sync_scroll_layout)
-        self.main_canvas.bind("<Configure>", _sync_scroll_layout)
+        self._sync_scroll_layout = _sync_scroll_layout
+        self.content_frame.bind("<Configure>", lambda _e: self.root.after_idle(_sync_scroll_layout))
+        self.main_canvas.bind("<Configure>", lambda _e: self.root.after_idle(_sync_scroll_layout))
 
         def _on_mousewheel(event):
             try:
+                step = -1 if event.delta > 0 else 1
                 w = event.widget
                 if isinstance(w, tk.Text):
+                    t_top, t_bot = w.yview()
+                    can_scroll_text = (t_top, t_bot) != (0.0, 1.0)
+                    if can_scroll_text and not ((step < 0 and t_top <= 0.0) or (step > 0 and t_bot >= 1.0)):
+                        return
+                c_top, c_bot = self.main_canvas.yview()
+                if (c_top, c_bot) == (0.0, 1.0):
                     return
-                if self.content_frame.winfo_reqheight() <= self.main_canvas.winfo_height():
-                    return
-                step = -1 if event.delta > 0 else 1
                 self.main_canvas.yview_scroll(step * 3, "units")
             except Exception:
                 pass
 
+        def _on_shift_mousewheel(event):
+            try:
+                c_left, c_right = self.main_canvas.xview()
+                if (c_left, c_right) == (0.0, 1.0):
+                    return
+                step = -1 if event.delta > 0 else 1
+                self.main_canvas.xview_scroll(step * 3, "units")
+            except Exception:
+                pass
+
         self.root.bind_all("<MouseWheel>", _on_mousewheel)
+        self.root.bind_all("<Shift-MouseWheel>", _on_shift_mousewheel)
+        self.root.after(120, _sync_scroll_layout)
 
         # 1. Path & Hook Installation Card
         card_hook = ttk.Frame(self.content_frame, style="Card.TFrame", padding=12)
@@ -682,6 +711,7 @@ class TikTokAutoRestartApp:
         self.notebook.add(tab_video_logs, text="🎬 Kho Video & Nhật Ký")
         self.notebook.add(tab_chat, text="💬 Tương Tác Chat Tự Động")
         self.notebook.add(tab_marquee, text="✨ Chữ Chạy LIVE")
+        self.notebook.bind("<<NotebookTabChanged>>", lambda _e: self.root.after_idle(self._sync_scroll_layout))
 
         # 4. Video Library Rotation Card (inside Tab 1)
         card_video = ttk.Frame(tab_video_logs, style="Card.TFrame", padding=12)
@@ -839,7 +869,7 @@ class TikTokAutoRestartApp:
             fg="#d0d6e8",
             font=("Consolas", 9),
             relief=tk.FLAT,
-            height=8,
+            height=6,
         )
         self.log_box.pack(fill=tk.BOTH, expand=True, pady=(6, 0))
 
@@ -962,7 +992,7 @@ class TikTokAutoRestartApp:
             insertbackground="#ffffff",
             font=("Segoe UI", 9),
             relief=tk.FLAT,
-            height=8,
+            height=6,
         )
         self.txt_chat_messages.pack(fill=tk.BOTH, expand=True, pady=(2, 6))
         if saved_msgs:
@@ -1153,7 +1183,7 @@ class TikTokAutoRestartApp:
         ).pack(side=tk.LEFT, padx=(4, 10), ipady=2)
 
         ttk.Label(mq_row3, text="Tốc độ:").pack(side=tk.LEFT)
-        self.var_marquee_speed_px = tk.StringVar(value=str(self.config.get("marquee_speed_px", 95)))
+        self.var_marquee_speed_px = tk.StringVar(value=str(self.config.get("marquee_speed_px", 65)))
         tk.Entry(
             mq_row3,
             textvariable=self.var_marquee_speed_px,
@@ -1510,7 +1540,7 @@ class TikTokAutoRestartApp:
         try:
             mq_speed = max(30, min(260, int(self.var_marquee_speed_px.get().strip())))
         except ValueError:
-            mq_speed = 95
+            mq_speed = 65
         mq_mode = self._mq_filter_label_to_key.get(self.var_marquee_filter_label.get(), "block_toxic")
 
         self.config.update(
