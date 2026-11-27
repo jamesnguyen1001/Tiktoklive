@@ -59,6 +59,8 @@ def default_config() -> dict[str, Any]:
         "marquee_font_size": 26,
         "marquee_speed_px": 65,
         "marquee_interleave_positive": True,
+        "title_rotation_enabled": False,
+        "live_title_pool": [],
     }
 
 

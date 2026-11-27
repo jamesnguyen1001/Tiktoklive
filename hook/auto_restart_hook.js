@@ -247,7 +247,8 @@ function createCoreModule() {
           enable_auto_post_before_live: true,
           scheduled_restart_enabled: false,
           scheduled_restart_min_min: 30,
-          scheduled_restart_max_min: 40
+          scheduled_restart_max_min: 40,
+          title_rotation_enabled: false
         },
         opts.config || {}
       );
@@ -256,6 +257,7 @@ function createCoreModule() {
       this.startLiveFn = opts.startLiveFn || (() => {});
       this.cancelActionsFn = opts.cancelActionsFn || (() => {});
       this.requestSwitchVideoFn = opts.requestSwitchVideoFn || (() => {});
+      this.requestSwitchTitleFn = opts.requestSwitchTitleFn || (() => {});
       this.disableAllowGiftsFn = opts.disableAllowGiftsFn || (() => {});
       this.enableAutoPostFn = opts.enableAutoPostFn || (() => {});
       this.videoSwitchDelayMs = opts.videoSwitchDelayMs !== undefined ? Number(opts.videoSwitchDelayMs) : null;
@@ -278,6 +280,7 @@ function createCoreModule() {
       this.lastTriggerTs = 0;
       this.lastIgnoredPerceptionTs = 0;
       this.currentVideoName = "";
+      this.currentLiveTitle = "";
       this.lastVideoSwitchError = "";
       this.nextVideoSwitchAtTs = 0;
       this.nextScheduledRestartAtTs = 0;
@@ -285,6 +288,7 @@ function createCoreModule() {
       this._cooldownTimer = null;
       this._verifyStartTimer = null;
       this._switchVideoTimer = null;
+      this._switchTitleTimer = null;
       this._periodicVideoTimer = null;
       this._scheduledRestartTimer = null;
       this._giftAuthTimer = null;
@@ -622,6 +626,13 @@ function createCoreModule() {
       this._emitState();
     }
 
+    setTitleSwitchResult(title) {
+      if (title) {
+        this.currentLiveTitle = String(title);
+      }
+      this._emitState();
+    }
+
     _startCooldownLoop(seconds, isManualTest) {
       this._clearTimers();
       this.state = "WAITING_COOLDOWN";
@@ -640,6 +651,20 @@ function createCoreModule() {
             this.requestSwitchVideoFn();
           } catch (_) {}
         }, delayMs);
+      }
+
+      if (this.config.title_rotation_enabled) {
+        const titleDelayMs =
+          this.videoSwitchDelayMs !== null && Number.isFinite(this.videoSwitchDelayMs)
+            ? Math.max(0, this.videoSwitchDelayMs)
+            : Math.min(2200, Math.max(400, Math.floor(seconds * 250)));
+        this._switchTitleTimer = setTimeout(() => {
+          this._switchTitleTimer = null;
+          if (this.state !== "WAITING_COOLDOWN") return;
+          try {
+            this.requestSwitchTitleFn();
+          } catch (_) {}
+        }, titleDelayMs);
       }
 
       if (this.config.disable_allow_gifts_before_live || this.config.enable_auto_post_before_live) {
@@ -763,6 +788,10 @@ function createCoreModule() {
         clearTimeout(this._switchVideoTimer);
         this._switchVideoTimer = null;
       }
+      if (this._switchTitleTimer) {
+        clearTimeout(this._switchTitleTimer);
+        this._switchTitleTimer = null;
+      }
       if (this._giftAuthTimer) {
         clearTimeout(this._giftAuthTimer);
         this._giftAuthTimer = null;
@@ -791,6 +820,7 @@ function createCoreModule() {
         last_violation_reason: this.lastViolationReason,
         last_ignored_perception_ts: this.lastIgnoredPerceptionTs,
         current_video_name: this.currentVideoName,
+        current_live_title: this.currentLiveTitle,
         last_video_switch_error: this.lastVideoSwitchError,
         next_video_switch_at_ts: this.nextVideoSwitchAtTs,
         next_scheduled_restart_at_ts: this.nextScheduledRestartAtTs,
@@ -1366,6 +1396,16 @@ function createCoreModule() {
     };
   }
 
+  function pickNextLiveTitle(titles, usedList, lastUsed, randomFn) {
+    const res = pickNextChatMessage(titles, usedList, lastUsed, randomFn);
+    return {
+      title: res.text,
+      text: res.text,
+      nextUsed: res.nextUsed,
+      cycleReset: res.cycleReset
+    };
+  }
+
   return {
     classifyPerceptionPayload,
     classifyDomText,
@@ -1375,6 +1415,7 @@ function createCoreModule() {
     findTargetMediaSource,
     computeHumanTypingDelayMs,
     pickNextChatMessage,
+    pickNextLiveTitle,
     dismissBlockingDialogsInDoc,
     createDomViolationScanner,
     AutoChatEngine,
@@ -1423,8 +1464,38 @@ if (typeof process !== "undefined" && process.versions && process.versions.elect
       const commandsPath = path.join(ipcDir, "commands.json");
       const eventsPath = path.join(ipcDir, "events.jsonl");
       const videoStatePath = path.join(ipcDir, "video_state.json");
+      const titleStatePath = path.join(ipcDir, "title_state.json");
       const liveCommentsPath = path.join(ipcDir, "live_comments.json");
       const VIDEO_EXTS = new Set([".mp4", ".mkv", ".mov", ".webm", ".flv", ".avi", ".m4v"]);
+
+      function pickNextTitleInPreload() {
+        const cfg = safeReadJsonSync(configPath, {});
+        const pool = Array.isArray(cfg.live_title_pool)
+          ? cfg.live_title_pool.map((x) => String(x || "").trim()).filter(Boolean)
+          : [];
+        if (pool.length === 0) {
+          return { success: false, error: "Danh sách Tiêu đề LIVE đang trống" };
+        }
+        const prev = safeReadJsonSync(titleStatePath, {});
+        const used = Array.isArray(prev.used_titles) ? prev.used_titles : [];
+        const lastCur = typeof prev.current_title === "string" ? prev.current_title : "";
+        const picked = core.pickNextLiveTitle(pool, used, lastCur);
+        if (!picked || !picked.text) {
+          return { success: false, error: "Không chọn được tiêu đề tiếp theo" };
+        }
+        atomicWriteJsonSync(titleStatePath, {
+          used_titles: picked.nextUsed,
+          current_title: picked.text,
+          last_switched_ts: Date.now()
+        });
+        return {
+          success: true,
+          title: picked.text,
+          playedCount: picked.nextUsed.length,
+          totalCount: pool.length,
+          cycleReset: Boolean(picked.cycleReset)
+        };
+      }
 
       function pickNextVideoInPreload() {
         const cfg = safeReadJsonSync(configPath, {});
@@ -1553,6 +1624,16 @@ if (typeof process !== "undefined" && process.versions && process.versions.elect
               { __source: "TT_AUTO_RESTART_PRELOAD", type: "VIDEO_SWITCH_FAILED", payload: { error: res.error || "" } },
               "*"
             );
+          }
+        } else if (msg.type === "REQUEST_NEXT_TITLE") {
+          const res = pickNextTitleInPreload();
+          if (res.success) {
+            window.postMessage(
+              { __source: "TT_AUTO_RESTART_PRELOAD", type: "APPLY_TITLE_SWITCH", payload: res },
+              "*"
+            );
+          } else {
+            appendEventLogSync("TITLE_SWITCH_ERROR", "Không thể đổi Tiêu đề LIVE: " + (res.error || "Lỗi không xác định"), {});
           }
         }
       });
@@ -2177,6 +2258,38 @@ if (typeof process !== "undefined" && process.versions && process.versions.elect
               }
             }
 
+            async function applyLiveRoomTitle(nextTitle, meta) {
+              try {
+                const cleanTitle = String(nextTitle || '').trim();
+                if (!cleanTitle) return false;
+                const svc = resolveStudioService();
+                if (!svc || !svc.room || typeof svc.room.updateLiveSetting !== 'function') {
+                  postToPreload('APPEND_EVENT', {
+                    eventType: 'TITLE_SWITCH_ERROR',
+                    message: 'Không kết nối được service.room.updateLiveSetting để đổi Tiêu đề LIVE.',
+                    extra: {}
+                  });
+                  return false;
+                }
+                await svc.room.updateLiveSetting({ title: cleanTitle, aiLiveTitle: undefined });
+                engine.setTitleSwitchResult(cleanTitle);
+                const progress = meta && meta.totalCount ? \` (\${meta.playedCount}/\${meta.totalCount}\${meta.cycleReset ? ' - Vòng mới' : ''})\` : '';
+                postToPreload('APPEND_EVENT', {
+                  eventType: 'TITLE_SWITCHED',
+                  message: \`Đã đổi Tiêu đề LIVE sang: "\${cleanTitle}"\${progress}\`,
+                  extra: { title: cleanTitle }
+                });
+                return true;
+              } catch (err) {
+                postToPreload('APPEND_EVENT', {
+                  eventType: 'TITLE_SWITCH_ERROR',
+                  message: 'Lỗi đổi Tiêu đề LIVE: ' + (err && err.message ? err.message : String(err)),
+                  extra: {}
+                });
+                return false;
+              }
+            }
+
             let lastObservedStatus = '';
             const engine = new core.AutoRestartEngine({
               isLiveFn: checkIsCurrentlyLive,
@@ -2185,6 +2298,9 @@ if (typeof process !== "undefined" && process.versions && process.versions.elect
               cancelActionsFn: clearActionFallbackTimers,
               requestSwitchVideoFn: () => {
                 postToPreload('REQUEST_NEXT_VIDEO', {});
+              },
+              requestSwitchTitleFn: () => {
+                postToPreload('REQUEST_NEXT_TITLE', {});
               },
               disableAllowGiftsFn: () => {
                 disableAllowGiftsIfNeeded(true);
@@ -2463,6 +2579,8 @@ if (typeof process !== "undefined" && process.versions && process.versions.elect
                 chatEngine.updateConfig(msg.payload);
               } else if (msg.type === 'APPLY_VIDEO_SWITCH' && msg.payload && msg.payload.videoPath) {
                 switchMediaSourceVideo(msg.payload.videoPath, msg.payload.sourceName || engine.config.video_source_name || '', msg.payload);
+              } else if (msg.type === 'APPLY_TITLE_SWITCH' && msg.payload && msg.payload.title) {
+                applyLiveRoomTitle(msg.payload.title, msg.payload);
               } else if (msg.type === 'VIDEO_SWITCH_FAILED' && msg.payload) {
                 engine.setVideoSwitchResult('', msg.payload.error || 'Lỗi chọn video kho');
               } else if (msg.type === 'EXEC_COMMAND' && msg.payload) {
@@ -2477,6 +2595,12 @@ if (typeof process !== "undefined" && process.versions && process.versions.elect
                   chatEngine.sendManualTest(msg.payload.text || '');
                 } else if (cmd === 'ADD_MARQUEE_SOURCE' && msg.payload.url) {
                   addOrUpdateMarqueeBrowserSource(msg.payload.url);
+                } else if (cmd === 'SWITCH_TITLE' && msg.payload.title) {
+                  applyLiveRoomTitle(msg.payload.title, {
+                    playedCount: msg.payload.played_count || 0,
+                    totalCount: msg.payload.total_count || 0,
+                    cycleReset: Boolean(msg.payload.cycle_reset)
+                  });
                 } else if (cmd === 'SWITCH_VIDEO' && msg.payload.video_path) {
                   switchMediaSourceVideo(
                     msg.payload.video_path,

@@ -896,6 +896,75 @@ class TestHookLogic(unittest.TestCase):
             f"Scheduled safe restart JS test failed: {res.stderr}\n{res.stdout}",
         )
 
+    def test_title_rotation_shuffle_bag_and_cooldown_hook(self):
+        script = r"""
+        const fs = require('fs');
+        const hook = require('./hook/auto_restart_hook.js');
+
+        if (typeof hook.pickNextLiveTitle !== 'function') {
+            throw new Error('Expected pickNextLiveTitle to be exported');
+        }
+
+        // 1. Shuffle-Bag non-repeating + cycle reset avoids immediate repeat
+        const pool = ['Title 1', 'Title 2', 'Title 3'];
+        let used = [];
+        let last = '';
+        const picked = [];
+        let seq = 0;
+        const detRand = () => { seq++; return (seq * 0.37) % 1; };
+        for (let i = 0; i < 3; i++) {
+            const r = hook.pickNextLiveTitle(pool, used, last, detRand);
+            if (!r.title || picked.includes(r.title)) {
+                throw new Error('Duplicate or empty title in cycle 1: ' + JSON.stringify(r));
+            }
+            picked.push(r.title);
+            used = r.nextUsed;
+            last = r.title;
+        }
+        const r4 = hook.pickNextLiveTitle(pool, used, last, detRand);
+        if (!r4.cycleReset || r4.title === picked[2]) {
+            throw new Error('Cycle 2 must reset and avoid immediate back-to-back repeat: ' + JSON.stringify(r4));
+        }
+
+        // 2. AutoRestartEngine invokes requestSwitchTitleFn during cooldown when enabled
+        let titleCalls = 0;
+        const engine = new hook.AutoRestartEngine({
+            config: { enabled: true, cooldown_min_sec: 5, title_rotation_enabled: true },
+            isLiveFn: () => true,
+            stopLiveFn: () => {},
+            startLiveFn: () => {},
+            requestSwitchTitleFn: () => { titleCalls++; },
+            videoSwitchDelayMs: 25,
+            onStateChange: () => {}
+        });
+        engine.state = 'LIVE';
+        engine.triggerScheduledRestart(35);
+
+        setTimeout(() => {
+            engine.cancelCooldown();
+            if (titleCalls !== 1) {
+                throw new Error('Expected requestSwitchTitleFn to be called once during cooldown, got ' + titleCalls);
+            }
+            const src = fs.readFileSync('./hook/auto_restart_hook.js', 'utf8');
+            if (!src.includes('updateLiveSetting({ title:')) {
+                throw new Error('Expected Main World to call svc.room.updateLiveSetting({ title: ... })');
+            }
+            if (!src.includes('SWITCH_TITLE')) {
+                throw new Error('Expected Main World to handle SWITCH_TITLE command');
+            }
+            if (!src.includes('REQUEST_NEXT_TITLE')) {
+                throw new Error('Expected Preload/Main World IPC REQUEST_NEXT_TITLE');
+            }
+            console.log('TITLE_ROTATION_JS_PASSED');
+        }, 70);
+        """
+        res = subprocess.run(["node", "-e", script], capture_output=True, text=True)
+        self.assertIn(
+            "TITLE_ROTATION_JS_PASSED",
+            res.stdout,
+            f"Title rotation JS test failed: {res.stderr}\n{res.stdout}",
+        )
+
 
 if __name__ == "__main__":
     unittest.main()

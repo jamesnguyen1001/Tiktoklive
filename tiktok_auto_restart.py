@@ -39,6 +39,7 @@ from core.marquee_overlay import (
     DEFAULT_MARQUEE_TEMPLATE,
     MarqueeOverlayServer,
 )
+from core.title_rotation import get_title_summary, parse_title_lines, pick_next_title
 from core.updater import (
     bump_patch_version,
     check_for_update,
@@ -108,6 +109,7 @@ class TikTokAutoRestartApp:
         self.ipc_dir = get_ipc_dir(self.appdata_dir)
         self.config_path = self.ipc_dir / "config.json"
         self.video_state_path = self.ipc_dir / "video_state.json"
+        self.title_state_path = self.ipc_dir / "title_state.json"
 
         self.config = default_config()
         saved_cfg = safe_read_json(self.config_path, default=None)
@@ -146,6 +148,7 @@ class TikTokAutoRestartApp:
         self.root.protocol("WM_DELETE_WINDOW", self._on_close_window)
         self._refresh_hook_status_ui()
         self._refresh_video_summary_ui()
+        self._refresh_title_summary_ui()
         self.root.after(2500, self._check_update_background)
         self._poll_loop()
 
@@ -708,9 +711,11 @@ class TikTokAutoRestartApp:
         tab_video_logs = ttk.Frame(self.notebook, style="TFrame")
         tab_chat = ttk.Frame(self.notebook, style="TFrame")
         tab_marquee = ttk.Frame(self.notebook, style="TFrame")
+        tab_titles = ttk.Frame(self.notebook, style="TFrame")
         self.notebook.add(tab_video_logs, text="🎬 Kho Video & Nhật Ký")
         self.notebook.add(tab_chat, text="💬 Tương Tác Chat Tự Động")
         self.notebook.add(tab_marquee, text="✨ Chữ Chạy LIVE")
+        self.notebook.add(tab_titles, text="📝 Tiêu Đề LIVE")
         self.notebook.bind("<<NotebookTabChanged>>", lambda _e: self.root.after_idle(self._sync_scroll_layout))
 
         # 4. Video Library Rotation Card (inside Tab 1)
@@ -1262,6 +1267,102 @@ class TikTokAutoRestartApp:
         )
         self.lbl_marquee_status.pack(fill=tk.X, pady=(8, 0))
 
+        # Tab 4: Random No-Repeat LIVE Room Title Rotation Card
+        card_titles = ttk.Frame(tab_titles, style="Card.TFrame", padding=12)
+        card_titles.pack(fill=tk.BOTH, expand=True, pady=(6, 0))
+
+        ttk.Label(
+            card_titles,
+            text="Tự Đổi Tiêu Đề Phòng LIVE Ngẫu Nhiên (Không lặp mỗi khi mở phòng mới hoặc Auto-Restart)",
+            style="Section.TLabel",
+        ).pack(anchor=tk.W)
+
+        title_row1 = ttk.Frame(card_titles, style="Card.TFrame")
+        title_row1.pack(fill=tk.X, pady=(6, 4))
+
+        self.var_title_rotation_enabled = tk.BooleanVar(
+            value=bool(self.config.get("title_rotation_enabled", False))
+        )
+        tk.Checkbutton(
+            title_row1,
+            text="Tự động đổi Tiêu đề LIVE ngẫu nhiên mỗi khi mở lại phòng (không lặp)",
+            variable=self.var_title_rotation_enabled,
+            bg="#1b1e2b",
+            fg="#00e676",
+            selectcolor="#262a3b",
+            activebackground="#1b1e2b",
+            activeforeground="#00e676",
+            font=("Segoe UI", 10, "bold"),
+            command=self._save_config_from_ui,
+        ).pack(side=tk.LEFT)
+
+        saved_titles = self.config.get("live_title_pool") or []
+        self.lbl_title_count = tk.Label(
+            title_row1,
+            text=f"Đang có: {len(saved_titles)} tiêu đề",
+            bg="#1b1e2b",
+            fg="#00f2ea",
+            font=("Segoe UI", 9, "bold"),
+        )
+        self.lbl_title_count.pack(side=tk.RIGHT)
+
+        ttk.Label(
+            card_titles,
+            text="Danh sách Tiêu đề LIVE (nhập mỗi dòng 1 tiêu đề — tối đa 60 ký tự/dòng):",
+        ).pack(anchor=tk.W, pady=(4, 2))
+
+        self.txt_live_titles = scrolledtext.ScrolledText(
+            card_titles,
+            bg="#0e1017",
+            fg="#e8eaf0",
+            insertbackground="#ffffff",
+            font=("Segoe UI", 9),
+            relief=tk.FLAT,
+            height=6,
+        )
+        self.txt_live_titles.pack(fill=tk.BOTH, expand=True, pady=(2, 6))
+        if saved_titles:
+            self.txt_live_titles.insert("1.0", "\n".join(saved_titles))
+
+        title_action_row = ttk.Frame(card_titles, style="Card.TFrame")
+        title_action_row.pack(fill=tk.X)
+
+        tk.Button(
+            title_action_row,
+            text="💾 Lưu Danh Sách Tiêu Đề",
+            command=self._save_config_from_ui,
+            bg="#00b0ff",
+            fg="#ffffff",
+            relief=tk.FLAT,
+            padx=12,
+            pady=4,
+            cursor="hand2",
+            font=("Segoe UI", 9, "bold"),
+        ).pack(side=tk.LEFT, padx=(0, 8))
+
+        tk.Button(
+            title_action_row,
+            text="🎲 Đổi Tiêu Đề Ngay",
+            command=self._on_switch_title_now_click,
+            bg="#7c4dff",
+            fg="#ffffff",
+            relief=tk.FLAT,
+            padx=12,
+            pady=4,
+            cursor="hand2",
+            font=("Segoe UI", 9, "bold"),
+        ).pack(side=tk.LEFT, padx=(0, 12))
+
+        self.lbl_title_status = tk.Label(
+            title_action_row,
+            text="📝 Chưa chọn tiêu đề — Nhập danh sách rồi bấm '🎲 Đổi Tiêu Đề Ngay'",
+            bg="#1b1e2b",
+            fg="#9ea4b8",
+            font=("Segoe UI", 9),
+            anchor="w",
+        )
+        self.lbl_title_status.pack(side=tk.LEFT, fill=tk.X, expand=True)
+
     def _choose_custom_dir(self):
         chosen = filedialog.askdirectory(title="Chọn thư mục cài đặt TikTok LIVE Studio")
         if not chosen:
@@ -1529,6 +1630,7 @@ class TikTokAutoRestartApp:
 
         greetings = parse_greeting_list(self.var_chat_greetings.get())
         chat_messages = parse_comment_lines(self.txt_chat_messages.get("1.0", tk.END))
+        live_titles = parse_title_lines(self.txt_live_titles.get("1.0", tk.END))
         chat_min_sec, chat_max_sec = sanitize_chat_intervals(
             self.var_chat_min_min.get(),
             self.var_chat_max_min.get(),
@@ -1579,11 +1681,55 @@ class TikTokAutoRestartApp:
                 "marquee_font_size": mq_font,
                 "marquee_speed_px": mq_speed,
                 "marquee_interleave_positive": bool(self.var_marquee_interleave.get()),
+                "title_rotation_enabled": bool(self.var_title_rotation_enabled.get()),
+                "live_title_pool": live_titles,
             }
         )
         atomic_write_json(self.config_path, self.config)
         self.lbl_chat_msg_count.configure(text=f"Đang có: {len(chat_messages)} câu")
+        self.lbl_title_count.configure(text=f"Đang có: {len(live_titles)} tiêu đề")
         self._refresh_video_summary_ui()
+        self._refresh_title_summary_ui()
+
+    def _on_switch_title_now_click(self):
+        self._save_config_from_ui()
+        pool = self.config.get("live_title_pool") or []
+        res = pick_next_title(pool, self.title_state_path)
+        if not res.get("success"):
+            messagebox.showwarning("Tiêu Đề LIVE", res.get("error", "Không thể chọn tiêu đề tiếp theo"))
+            return
+        self.watcher.issue_command(
+            "SWITCH_TITLE",
+            {
+                "title": res["title"],
+                "played_count": res["played_count"],
+                "total_count": res["total_count"],
+                "cycle_reset": res["cycle_reset"],
+            },
+        )
+        append_event_log(
+            self.ipc_dir,
+            "USER_SWITCH_TITLE",
+            f"Đã gửi lệnh đổi Tiêu đề LIVE sang: \"{res['title']}\" ({res['played_count']}/{res['total_count']})",
+            {},
+        )
+        self._refresh_title_summary_ui()
+
+    def _refresh_title_summary_ui(self, state: dict | None = None):
+        pool = self.config.get("live_title_pool") or []
+        if not pool:
+            self.lbl_title_status.configure(
+                text="📝 Danh sách trống — Nhập mỗi dòng 1 tiêu đề rồi bấm Lưu.",
+                fg="#9ea4b8",
+            )
+            return
+        summary = get_title_summary(pool, self.title_state_path)
+        cur = (state or {}).get("current_live_title") or summary.get("current_title") or "Chưa đổi"
+        short_cur = (cur[:36] + "…") if len(cur) > 36 else cur
+        self.lbl_title_status.configure(
+            text=f"📝 Vòng này: {summary['played_count']}/{summary['total_count']} | Đang dùng: \"{short_cur}\"",
+            fg="#00e676" if self.config.get("title_rotation_enabled") else "#d0d6e8",
+        )
 
     def _on_copy_marquee_url_click(self):
         url = self.marquee_server.marquee_url
@@ -2040,6 +2186,7 @@ class TikTokAutoRestartApp:
             if now_vid_ts - self._last_video_summary_ts >= 3.0:
                 self._last_video_summary_ts = now_vid_ts
                 self._refresh_video_summary_ui(state)
+                self._refresh_title_summary_ui(state)
 
             next_vid_ts = state.get("next_video_switch_at_ts", 0) or 0
             if next_vid_ts > 0 and status == "LIVE":
