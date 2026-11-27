@@ -28,6 +28,9 @@ function createCoreModule() {
     "verify you are human",
     "quyền truy cập live của bạn đã bị thu hồi",
     "quyền truy cập live của bạn sẽ không được khôi phục",
+    "quyền truy cập live bị đình chỉ",
+    "live access suspended",
+    "live access revoked",
     "live access has been suspended",
     "live access has been revoked",
     "đình chỉ quyền truy cập live"
@@ -2500,15 +2503,39 @@ if (typeof process !== "undefined" && process.versions && process.versions.elect
                     break;
                   }
                 }
-                if (existing && typeof svc.source.updateSource === 'function') {
+                if (existing) {
+                  if (existing.visible === false && typeof svc.source.toggleVisible === 'function') {
+                    try {
+                      await svc.source.toggleVisible(existing.id, { visible: true, recordHistory: false });
+                    } catch (_) {}
+                  }
+                  const freshUrl = url + (url.includes('?') ? '&' : '?') + 'v=' + Date.now();
                   const nextPayload = Object.assign({}, existing.payload || {}, {
-                    url: url,
-                    enableAudio: false
+                    url: freshUrl,
+                    cx: 1080,
+                    cy: 90,
+                    enableAudio: false,
+                    enableCustomResolution: true
                   });
-                  await svc.source.updateSource(existing.id, { payload: nextPayload });
+                  if (typeof svc.source.replaceSource === 'function') {
+                    await svc.source.replaceSource(
+                      existing.id,
+                      Object.assign({}, existing, { visible: true, deactiveWhenNotShow: false, payload: nextPayload }),
+                      { recordHistory: false }
+                    );
+                  } else if (typeof svc.source.updateSource === 'function') {
+                    await svc.source.updateSource(existing.id, { payload: nextPayload });
+                  }
+                  try {
+                    if (typeof svc.source.reloadBrowserWin === 'function') {
+                      await svc.source.reloadBrowserWin(existing.id);
+                    } else if (typeof svc.source.reloadBrowserSourceWin === 'function') {
+                      await svc.source.reloadBrowserSourceWin(existing.id);
+                    }
+                  } catch (_) {}
                   postToPreload('APPEND_EVENT', {
                     eventType: 'MARQUEE_SOURCE_ADDED',
-                    message: 'Đã cập nhật nguồn Link "Live Marquee" trong Scene hiện tại: ' + url,
+                    message: 'Đã bật hiển thị & nạp lại nguồn Link "Live Marquee" trong Scene: ' + url,
                     extra: { url }
                   });
                   return true;
@@ -2559,11 +2586,22 @@ if (typeof process !== "undefined" && process.versions && process.versions.elect
               if (liveNow) {
                 harvestLiveCommentsIfNeeded();
               } else if (engine.state === 'IDLE') {
-                if (engine.config.disable_allow_gifts_before_live) {
-                  disableAllowGiftsIfNeeded(false);
-                }
-                if (engine.config.enable_auto_post_before_live) {
-                  enableAutoPostIfNeeded(false);
+                try {
+                  const svc = resolveStudioService();
+                  const banned = svc && svc.room && svc.room.isBanned && typeof svc.room.isBanned.getSnapshot === 'function'
+                    ? Boolean(svc.room.isBanned.getSnapshot())
+                    : false;
+                  if (banned) {
+                    engine.triggerFatal('Tài khoản bị khóa quyền LIVE (LIVE access suspended)');
+                  }
+                } catch (_) {}
+                if (engine.state === 'IDLE') {
+                  if (engine.config.disable_allow_gifts_before_live) {
+                    disableAllowGiftsIfNeeded(false);
+                  }
+                  if (engine.config.enable_auto_post_before_live) {
+                    enableAutoPostIfNeeded(false);
+                  }
                 }
               }
               chatEngine.onLiveStateChange(engine.state === 'LIVE');

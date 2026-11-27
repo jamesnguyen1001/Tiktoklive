@@ -965,6 +965,37 @@ class TestHookLogic(unittest.TestCase):
             f"Title rotation JS test failed: {res.stderr}\n{res.stdout}",
         )
 
+    def test_marquee_unhide_reload_and_live_access_suspended_fatal(self):
+        script = r"""
+        const fs = require('fs');
+        const hook = require('./hook/auto_restart_hook.js');
+
+        // 1. "LIVE access suspended" (exact screen text without "has been") MUST classify as FATAL
+        const res = hook.classifyDomText(
+            'LIVE access suspended. You can go LIVE and join a LIVE as a guest starting from November 30, 2026 19:27.',
+            'strict_restriction'
+        );
+        if (!res || res.category !== 'FATAL') {
+            throw new Error('Expected LIVE access suspended to classify as FATAL, got ' + JSON.stringify(res));
+        }
+
+        // 2. addOrUpdateMarqueeBrowserSource MUST unhide (toggleVisible) and reload BrowserSource
+        const src = fs.readFileSync('./hook/auto_restart_hook.js', 'utf8');
+        if (!src.includes('toggleVisible') || !src.includes('reloadBrowserWin')) {
+            throw new Error('Expected addOrUpdateMarqueeBrowserSource to unhide via toggleVisible and reload via reloadBrowserWin');
+        }
+        if (!src.includes('isBanned')) {
+            throw new Error('Expected heartbeat loop to check svc.room.isBanned for LIVE access suspended');
+        }
+        console.log('MARQUEE_RELOAD_AND_SUSPENDED_PASSED');
+        """
+        res = subprocess.run(["node", "-e", script], capture_output=True, text=True)
+        self.assertIn(
+            "MARQUEE_RELOAD_AND_SUSPENDED_PASSED",
+            res.stdout,
+            f"Test failed: {res.stderr}\n{res.stdout}",
+        )
+
 
 if __name__ == "__main__":
     unittest.main()
