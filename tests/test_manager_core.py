@@ -98,6 +98,17 @@ class TestManagerCore(unittest.TestCase):
         self.assertIn("enable_auto_post_before_live", gui_src)
         self.assertIn("Auto-post", gui_src)
 
+    def test_default_config_and_gui_have_scheduled_safe_restart_option(self):
+        cfg = default_config()
+        self.assertIn("scheduled_restart_enabled", cfg)
+        self.assertEqual(cfg["scheduled_restart_min_min"], 30)
+        self.assertEqual(cfg["scheduled_restart_max_min"], 40)
+        gui_src = (Path(__file__).resolve().parent.parent / "tiktok_auto_restart.py").read_text(encoding="utf-8")
+        self.assertIn("scheduled_restart_enabled", gui_src)
+        self.assertIn("var_sched_restart_min", gui_src)
+        self.assertIn("var_sched_restart_max", gui_src)
+        self.assertIn("lbl_scheduled_restart", gui_src)
+
 
 if __name__ == "__main__":
     unittest.main()

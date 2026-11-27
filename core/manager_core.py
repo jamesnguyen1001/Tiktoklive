@@ -48,6 +48,9 @@ def default_config() -> dict[str, Any]:
         "auto_chat_messages": [],
         "auto_chat_human_typing": True,
         "dom_grace_sec": 20,
+        "scheduled_restart_enabled": False,
+        "scheduled_restart_min_min": 30,
+        "scheduled_restart_max_min": 40,
         "marquee_enabled": True,
         "marquee_port": 18765,
         "marquee_filter_mode": "block_toxic",  # "block_toxic" | "strict_positive"

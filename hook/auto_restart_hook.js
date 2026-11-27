@@ -244,7 +244,10 @@ function createCoreModule() {
           video_periodic_switch_enabled: false,
           video_periodic_interval_min: 40,
           disable_allow_gifts_before_live: true,
-          enable_auto_post_before_live: true
+          enable_auto_post_before_live: true,
+          scheduled_restart_enabled: false,
+          scheduled_restart_min_min: 30,
+          scheduled_restart_max_min: 40
         },
         opts.config || {}
       );
@@ -258,6 +261,8 @@ function createCoreModule() {
       this.videoSwitchDelayMs = opts.videoSwitchDelayMs !== undefined ? Number(opts.videoSwitchDelayMs) : null;
       this.periodicVideoIntervalOverrideMs =
         opts.periodicVideoIntervalOverrideMs !== undefined ? Number(opts.periodicVideoIntervalOverrideMs) : null;
+      this.scheduledRestartOverrideMs =
+        opts.scheduledRestartOverrideMs !== undefined ? Number(opts.scheduledRestartOverrideMs) : null;
       this.domGraceOverrideMs = opts.domGraceOverrideMs !== undefined ? Number(opts.domGraceOverrideMs) : null;
       this.onStateChange = opts.onStateChange || (() => {});
       this.onLogEvent = opts.onLogEvent || (() => {});
@@ -275,11 +280,13 @@ function createCoreModule() {
       this.currentVideoName = "";
       this.lastVideoSwitchError = "";
       this.nextVideoSwitchAtTs = 0;
+      this.nextScheduledRestartAtTs = 0;
       this.startRetryCount = 0;
       this._cooldownTimer = null;
       this._verifyStartTimer = null;
       this._switchVideoTimer = null;
       this._periodicVideoTimer = null;
+      this._scheduledRestartTimer = null;
       this._giftAuthTimer = null;
     }
 
@@ -287,6 +294,9 @@ function createCoreModule() {
       if (!newCfg || typeof newCfg !== "object") return;
       const prevPeriodicEnabled = Boolean(this.config.video_periodic_switch_enabled);
       const prevPeriodicMin = Number(this.config.video_periodic_interval_min) || 40;
+      const prevSchedEnabled = Boolean(this.config.scheduled_restart_enabled);
+      const prevSchedMin = Number(this.config.scheduled_restart_min_min) || 30;
+      const prevSchedMax = Number(this.config.scheduled_restart_max_min) || 40;
       let changed = false;
       for (const k of Object.keys(newCfg)) {
         if (this.config[k] !== newCfg[k]) {
@@ -303,6 +313,20 @@ function createCoreModule() {
           this.resetPeriodicVideoTimer();
         } else {
           this._clearPeriodicVideoTimer();
+        }
+      }
+      const nowSchedEnabled = Boolean(this.config.scheduled_restart_enabled);
+      const nowSchedMin = Number(this.config.scheduled_restart_min_min) || 30;
+      const nowSchedMax = Number(this.config.scheduled_restart_max_min) || 40;
+      if (
+        prevSchedEnabled !== nowSchedEnabled ||
+        prevSchedMin !== nowSchedMin ||
+        prevSchedMax !== nowSchedMax
+      ) {
+        if (nowSchedEnabled && this.state === "LIVE") {
+          this.resetScheduledRestartTimer();
+        } else {
+          this._clearScheduledRestartTimer();
         }
       }
       this._emitState();
@@ -351,6 +375,74 @@ function createCoreModule() {
       }, delayMs);
     }
 
+    _computeScheduledRestartDelayMs(randomFn) {
+      if (this.scheduledRestartOverrideMs !== null && Number.isFinite(this.scheduledRestartOverrideMs)) {
+        return Math.max(10, this.scheduledRestartOverrideMs);
+      }
+      const minMin = Math.max(5, Number(this.config.scheduled_restart_min_min) || 30);
+      const maxMin = Math.max(minMin, Number(this.config.scheduled_restart_max_min) || 40);
+      const rnd = typeof randomFn === "function" ? randomFn : Math.random;
+      const r = Math.max(0, Math.min(0.9999999, Number(rnd()) || 0));
+      const minMs = minMin * 60 * 1000;
+      const maxMs = maxMin * 60 * 1000;
+      return Math.round(minMs + r * (maxMs - minMs));
+    }
+
+    _clearScheduledRestartTimer() {
+      if (this._scheduledRestartTimer) {
+        clearTimeout(this._scheduledRestartTimer);
+        this._scheduledRestartTimer = null;
+      }
+      this.nextScheduledRestartAtTs = 0;
+    }
+
+    resetScheduledRestartTimer() {
+      this._clearScheduledRestartTimer();
+      if (this.state !== "LIVE" || !this.config.scheduled_restart_enabled) {
+        return;
+      }
+      const delayMs = this._computeScheduledRestartDelayMs();
+      const plannedMins = Math.max(1, Math.round(delayMs / 60000));
+      this.nextScheduledRestartAtTs = Date.now() + delayMs;
+      this._scheduledRestartTimer = setTimeout(() => {
+        this._scheduledRestartTimer = null;
+        this.nextScheduledRestartAtTs = 0;
+        if (this.state !== "LIVE" || !this.config.scheduled_restart_enabled) {
+          return;
+        }
+        this.triggerScheduledRestart(plannedMins);
+      }, delayMs);
+    }
+
+    triggerScheduledRestart(plannedMins) {
+      if (this.state !== "LIVE") {
+        return false;
+      }
+      const now = Date.now();
+      this.lastTriggerTs = now;
+      this.lastViolationReason = `Tự tắt & mở lại định kỳ an toàn (${plannedMins} phút)`;
+      this.state = "STOPPING";
+      const cooldownSec = this.computeCooldownSeconds();
+      this.countdownRemaining = cooldownSec;
+
+      this.onLogEvent(
+        "SCHEDULED_RESTART",
+        `Chủ động tắt & phát lại định kỳ an toàn (đã chạy ${plannedMins} phút) -> Nghỉ ${cooldownSec}s, đổi video & mở phòng mới.`,
+        { planned_min: plannedMins, cooldown_sec: cooldownSec }
+      );
+      this._emitState();
+
+      try {
+        this.stopLiveFn();
+      } catch (err) {
+        this.onLogEvent("ERROR", "Lỗi khi gọi hàm tắt LIVE (định kỳ): " + (err && err.message ? err.message : String(err)), {});
+      }
+
+      // Pass isManualTest=true so planned proactive restarts NEVER consume violation Circuit Breaker quota!
+      this._startCooldownLoop(cooldownSec, true);
+      return true;
+    }
+
     computeCooldownSeconds() {
       const minSec = Math.max(5, Number(this.config.cooldown_min_sec) || 30);
       if (!this.config.use_jitter) {
@@ -385,6 +477,7 @@ function createCoreModule() {
             });
           }
           this.resetPeriodicVideoTimer();
+          this.resetScheduledRestartTimer();
           this._emitState();
         }
       } else {
@@ -392,6 +485,7 @@ function createCoreModule() {
         if (this.state === "LIVE") {
           // User manually ended the stream! Protect manual stop: go to IDLE, never auto-restart.
           this._clearPeriodicVideoTimer();
+          this._clearScheduledRestartTimer();
           this.state = "IDLE";
           this.onLogEvent("MANUAL_STOP", "Phát hiện tắt LIVE thủ công -> Chuyển về IDLE (Không tự bật lại).", {});
           this._emitState();
@@ -674,6 +768,7 @@ function createCoreModule() {
         this._giftAuthTimer = null;
       }
       this._clearPeriodicVideoTimer();
+      this._clearScheduledRestartTimer();
       try {
         this.cancelActionsFn();
       } catch (_) {}
@@ -698,6 +793,7 @@ function createCoreModule() {
         current_video_name: this.currentVideoName,
         last_video_switch_error: this.lastVideoSwitchError,
         next_video_switch_at_ts: this.nextVideoSwitchAtTs,
+        next_scheduled_restart_at_ts: this.nextScheduledRestartAtTs,
         last_updated_ts: Date.now()
       };
     }
@@ -1168,6 +1264,108 @@ function createCoreModule() {
     }
   }
 
+  const DIALOG_CONTAINER_SELECTOR =
+    '[class*="Dialog"], [class*="dialog" i], [class*="Modal"], [class*="modal" i], [role="dialog"], [role="alertdialog"], [class*="Popup"], [class*="popup" i]';
+  const VIOLATION_NODE_SELECTOR =
+    '[class*="Dialog"], [class*="dialog" i], [class*="Modal"], [class*="modal" i], [class*="Toast"], [class*="toast" i], [role="dialog"], [role="alertdialog"], [role="alert"]';
+  const DISMISS_BTN_LABELS = new Set([
+    "ok",
+    "đã hiểu",
+    "got it",
+    "đóng",
+    "close",
+    "i understand",
+    "understand",
+    "confirm",
+    "xác nhận",
+    "dismiss"
+  ]);
+
+  function dismissBlockingDialogsInDoc(doc) {
+    let clickedCount = 0;
+    try {
+      if (!doc || typeof doc.querySelectorAll !== "function") return 0;
+      const clickedSet = new Set();
+      const containers = doc.querySelectorAll(DIALOG_CONTAINER_SELECTOR);
+      for (const container of containers) {
+        if (!container || typeof container.querySelectorAll !== "function") continue;
+        const btns = container.querySelectorAll('button, [role="button"]');
+        for (const btn of btns) {
+          if (!btn || clickedSet.has(btn) || typeof btn.click !== "function") continue;
+          const label = String(btn.textContent || btn.innerText || "").trim().toLowerCase();
+          if (DISMISS_BTN_LABELS.has(label)) {
+            clickedSet.add(btn);
+            try {
+              btn.click();
+              clickedCount += 1;
+            } catch (_) {}
+          }
+        }
+      }
+      // Fallback: standalone close icon buttons inside dialogs/overlays
+      const iconBtns = doc.querySelectorAll('[class*="closeButton"], [class*="close-btn"], [aria-label="Close"], [aria-label="Đóng"]');
+      for (const btn of iconBtns) {
+        if (!btn || clickedSet.has(btn) || typeof btn.click !== "function") continue;
+        const label = String(btn.textContent || btn.innerText || "").trim().toLowerCase();
+        if (label && !DISMISS_BTN_LABELS.has(label) && label !== "×" && label !== "x") continue;
+        clickedSet.add(btn);
+        try {
+          btn.click();
+          clickedCount += 1;
+        } catch (_) {}
+      }
+    } catch (_) {}
+    return clickedCount;
+  }
+
+  function createDomViolationScanner(classifyFn, onFatal, onRestart) {
+    const handledNodes = new WeakSet();
+
+    function safeQuery(doc) {
+      if (!doc || typeof doc.querySelectorAll !== "function") return [];
+      try {
+        return Array.from(doc.querySelectorAll(VIOLATION_NODE_SELECTOR));
+      } catch (_) {
+        // Fallback if a mock/older engine doesn't support case-insensitive attribute flag "i"
+        try {
+          return Array.from(doc.querySelectorAll('[class*="Dialog"], [class*="Modal"], [class*="Toast"], [role="dialog"], [role="alert"]'));
+        } catch (__) {
+          return [];
+        }
+      }
+    }
+
+    return {
+      markExistingAsStale(doc) {
+        const nodes = safeQuery(doc);
+        for (const node of nodes) {
+          if (node && typeof node === "object") {
+            handledNodes.add(node);
+          }
+        }
+      },
+      scan(doc) {
+        const nodes = safeQuery(doc);
+        for (const node of nodes) {
+          if (!node || typeof node !== "object") continue;
+          if (handledNodes.has(node)) continue;
+          const txt = String(node.textContent || node.innerText || "");
+          if (!txt || txt.length < 15) continue;
+          const res = classifyFn(txt);
+          if (res && res.category === "FATAL") {
+            handledNodes.add(node);
+            onFatal(res.reason);
+            break;
+          } else if (res && res.category === "RESTART") {
+            handledNodes.add(node);
+            onRestart(res.reason);
+            break;
+          }
+        }
+      }
+    };
+  }
+
   return {
     classifyPerceptionPayload,
     classifyDomText,
@@ -1177,6 +1375,8 @@ function createCoreModule() {
     findTargetMediaSource,
     computeHumanTypingDelayMs,
     pickNextChatMessage,
+    dismissBlockingDialogsInDoc,
+    createDomViolationScanner,
     AutoChatEngine,
     AutoRestartEngine
   };
@@ -1427,16 +1627,13 @@ if (typeof process !== "undefined" && process.versions && process.versions.elect
               return false;
             }
 
+            let domScanner = null;
             function closeAnyBlockingDialogs() {
               try {
-                // Dismiss violation dialog or end_live summary page close buttons
-                const closeButtons = document.querySelectorAll('[class*="Dialog"] button, [class*="closeButton"], [class*="close-"]');
-                closeButtons.forEach((btn) => {
-                  const txt = (btn.innerText || '').trim().toLowerCase();
-                  if (txt === 'ok' || txt === 'đã hiểu' || txt === 'got it' || txt === 'đóng' || txt === 'close') {
-                    btn.click();
-                  }
-                });
+                core.dismissBlockingDialogsInDoc(document);
+                if (domScanner) {
+                  domScanner.markExistingAsStale(document);
+                }
               } catch (_) {}
             }
 
@@ -1459,6 +1656,9 @@ if (typeof process !== "undefined" && process.versions && process.versions.elect
             function performStopLive() {
               clearActionFallbackTimers();
               closeAnyBlockingDialogs();
+              scheduleActionFallback(() => {
+                closeAnyBlockingDialogs();
+              }, 1500);
               let pubSubDispatched = false;
               // Primary method: Internal PubSub direct stop (publish ONLY ONCE to MAIN_PROCESS.STOP_STREAM)
               if (window.PubSub && typeof window.PubSub.publishSync === 'function') {
@@ -1977,6 +2177,7 @@ if (typeof process !== "undefined" && process.versions && process.versions.elect
               }
             }
 
+            let lastObservedStatus = '';
             const engine = new core.AutoRestartEngine({
               isLiveFn: checkIsCurrentlyLive,
               stopLiveFn: performStopLive,
@@ -1992,6 +2193,10 @@ if (typeof process !== "undefined" && process.versions && process.versions.elect
                 enableAutoPostIfNeeded(true);
               },
               onStateChange: (snap) => {
+                if (snap.status === 'LIVE' && lastObservedStatus !== 'LIVE') {
+                  closeAnyBlockingDialogs();
+                }
+                lastObservedStatus = snap.status;
                 if (chatEngine) {
                   chatEngine.onLiveStateChange(snap.status === 'LIVE');
                 }
@@ -2067,20 +2272,23 @@ if (typeof process !== "undefined" && process.versions && process.versions.elect
             }
 
             // Layer 2: DOM MutationObserver for restriction modals & toasts (works even when minimized)
+            // Uses WeakSet deduplication so a lingering/stale modal from a previous session can NEVER re-trigger!
+            domScanner = core.createDomViolationScanner(
+              (txt) => core.classifyDomText(txt, engine.config.filter_mode),
+              (reason) => {
+                closeAnyBlockingDialogs();
+                engine.triggerFatal(reason);
+              },
+              (reason) => {
+                closeAnyBlockingDialogs();
+                engine.triggerRestriction(reason, false, { source: 'dom' });
+              }
+            );
+
             function scanDomForViolations() {
               try {
-                const nodes = document.querySelectorAll('[class*="Dialog"], [class*="Modal"], [class*="Toast"], [role="dialog"], [role="alert"]');
-                for (const node of nodes) {
-                  const txt = node.textContent || node.innerText || '';
-                  if (!txt || txt.length < 15) continue;
-                  const res = core.classifyDomText(txt, engine.config.filter_mode);
-                  if (res.category === 'FATAL') {
-                    engine.triggerFatal(res.reason);
-                    break;
-                  } else if (res.category === 'RESTART') {
-                    engine.triggerRestriction(res.reason, false, { source: 'dom' });
-                    break;
-                  }
+                if (domScanner) {
+                  domScanner.scan(document);
                 }
               } catch (_) {}
             }

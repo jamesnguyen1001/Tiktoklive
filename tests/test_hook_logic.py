@@ -721,6 +721,181 @@ class TestHookLogic(unittest.TestCase):
             f"DOM grace & marquee hook test failed: {res.stderr}\n{res.stdout}",
         )
 
+    def test_stale_modal_dismissal_and_dedup_prevents_3x_circuit_breaker(self):
+        script = r"""
+        const hook = require('./hook/auto_restart_hook.js');
+
+        if (typeof hook.dismissBlockingDialogsInDoc !== 'function') {
+            throw new Error('Expected dismissBlockingDialogsInDoc to be exported');
+        }
+        if (typeof hook.createDomViolationScanner !== 'function') {
+            throw new Error('Expected createDomViolationScanner to be exported');
+        }
+
+        // 1. Mock TikTok LIVE Studio modal (lowercase modal class + role="dialog") with Appeal & OK buttons
+        let appealClicks = 0;
+        let okClicks = 0;
+        const appealBtn = {
+            textContent: 'Appeal',
+            innerText: '', // Simulate minimized window where innerText can be empty!
+            click() { appealClicks++; }
+        };
+        const okBtn = {
+            textContent: 'OK',
+            innerText: '',
+            click() { okClicks++; }
+        };
+        const staleModalNode = {
+            textContent: 'LIVE visibility restricted. Your LIVE is not eligible for recommendation due to reproduced content.',
+            innerText: '',
+            querySelectorAll(sel) {
+                if (sel.includes('button')) return [appealBtn, okBtn];
+                return [];
+            }
+        };
+        const mockDoc = {
+            querySelectorAll(sel) {
+                if (sel.includes('dialog') || sel.includes('modal') || sel.includes('Modal') || sel.includes('Dialog')) {
+                    return [staleModalNode];
+                }
+                return [];
+            }
+        };
+
+        const clicked = hook.dismissBlockingDialogsInDoc(mockDoc);
+        if (clicked !== 1 || okClicks !== 1 || appealClicks !== 0) {
+            throw new Error(`Expected ONLY OK button clicked once (not Appeal), got clicked=${clicked}, ok=${okClicks}, appeal=${appealClicks}`);
+        }
+
+        // 2. Stale DOM node that stays mounted MUST NOT re-trigger on subsequent scans or after markExistingAsStale
+        const triggers = [];
+        const scanner = hook.createDomViolationScanner(
+            (txt) => hook.classifyDomText(txt, 'strict_restriction'),
+            (r) => triggers.push('FATAL:' + r),
+            (r) => triggers.push('RESTART:' + r)
+        );
+
+        // First scan catches a fresh modal once
+        scanner.scan(mockDoc);
+        // Second and third scans on the EXACT same still-open modal MUST NOT re-trigger!
+        scanner.scan(mockDoc);
+        scanner.scan(mockDoc);
+        if (triggers.length !== 1) {
+            throw new Error(`Expected stale modal to trigger at most ONCE, got ${triggers.length}: ${JSON.stringify(triggers)}`);
+        }
+
+        // A brand-new modal node created before LIVE starts, marked stale on LIVE start, MUST NOT trigger at all!
+        const preExistingModal = {
+            textContent: 'Your LIVE has been restricted due to reproduced content.',
+            innerText: ''
+        };
+        const docWithPreExisting = {
+            querySelectorAll() { return [preExistingModal]; }
+        };
+        const triggers2 = [];
+        const scanner2 = hook.createDomViolationScanner(
+            (txt) => hook.classifyDomText(txt, 'strict_restriction'),
+            (r) => triggers2.push('FATAL:' + r),
+            (r) => triggers2.push('RESTART:' + r)
+        );
+        scanner2.markExistingAsStale(docWithPreExisting);
+        scanner2.scan(docWithPreExisting);
+        if (triggers2.length !== 0) {
+            throw new Error(`Expected pre-existing stale modal marked on LIVE start to be ignored, got ${JSON.stringify(triggers2)}`);
+        }
+
+        console.log('STALE_MODAL_DEDUP_AND_DISMISS_PASSED');
+        """
+        res = subprocess.run(["node", "-e", script], capture_output=True, text=True)
+        self.assertIn(
+            "STALE_MODAL_DEDUP_AND_DISMISS_PASSED",
+            res.stdout,
+            f"Stale modal dedup/dismiss test failed: {res.stderr}\n{res.stdout}",
+        )
+
+    def test_scheduled_safe_restart_30_40_min_random_and_bypasses_circuit_breaker(self):
+        script = r"""
+        const hook = require('./hook/auto_restart_hook.js');
+
+        let stops = 0;
+        let starts = 0;
+        let videoSwitches = 0;
+        const events = [];
+        const engine = new hook.AutoRestartEngine({
+            config: {
+                enabled: true,
+                cooldown_min_sec: 1,
+                max_restarts_per_hour: 1, // Tight breaker: MUST NOT trip on planned scheduled restarts!
+                video_rotation_enabled: true,
+                scheduled_restart_enabled: true,
+                scheduled_restart_min_min: 30,
+                scheduled_restart_max_min: 40
+            },
+            isLiveFn: () => engine._mockLive,
+            stopLiveFn: () => { stops++; engine._mockLive = false; },
+            startLiveFn: () => { starts++; engine._mockLive = true; engine.syncLiveStatus(true); },
+            requestSwitchVideoFn: () => { videoSwitches++; },
+            videoSwitchDelayMs: 15,
+            scheduledRestartOverrideMs: 55,
+            onStateChange: () => {},
+            onLogEvent: (t, m) => { events.push({ t, m }); }
+        });
+
+        // 1. Verify real random interval calculation falls strictly inside [30m, 40m]
+        const engRange = new hook.AutoRestartEngine({
+            config: { scheduled_restart_enabled: true, scheduled_restart_min_min: 30, scheduled_restart_max_min: 40 }
+        });
+        const msLow = engRange._computeScheduledRestartDelayMs(() => 0.0);
+        const msMid = engRange._computeScheduledRestartDelayMs(() => 0.5);
+        const msHigh = engRange._computeScheduledRestartDelayMs(() => 0.9999);
+        if (msLow !== 30 * 60 * 1000 || msMid < 34 * 60 * 1000 || msMid > 36 * 60 * 1000 || msHigh > 40 * 60 * 1000 || msHigh < 39 * 60 * 1000) {
+            throw new Error(`Invalid scheduled delay range: low=${msLow}, mid=${msMid}, high=${msHigh}`);
+        }
+
+        // 2. Enter LIVE -> next_scheduled_restart_at_ts must be armed
+        engine._mockLive = true;
+        engine.syncLiveStatus(true);
+        const snapLive = engine.getStateSnapshot();
+        if (!snapLive.next_scheduled_restart_at_ts || snapLive.next_scheduled_restart_at_ts <= 0) {
+            throw new Error('Expected next_scheduled_restart_at_ts > 0 when LIVE with scheduled_restart_enabled');
+        }
+
+        // 3. Wait for scheduled restart to trigger stop -> cooldown -> video switch -> without tripping breaker!
+        setTimeout(() => {
+            if (stops !== 1) {
+                throw new Error('Expected 1 planned stop from scheduled restart, got ' + stops);
+            }
+            if (engine.state === 'PAUSED_BREAKER' || engine.state === 'PAUSED_FATAL') {
+                throw new Error('Scheduled restart MUST NOT trip circuit breaker, got ' + engine.state);
+            }
+            if (!events.some((e) => e.t === 'SCHEDULED_RESTART')) {
+                throw new Error('Expected SCHEDULED_RESTART log event, got ' + JSON.stringify(events));
+            }
+            const snapCd = engine.getStateSnapshot();
+            if (snapCd.restarts_last_hour !== 0) {
+                throw new Error('Scheduled restart must NOT consume violation circuit breaker quota, got restarts_last_hour=' + snapCd.restarts_last_hour);
+            }
+            engine.cancelCooldown();
+
+            // 4. Manual stop clears scheduled timer cleanly
+            engine._mockLive = true;
+            engine.syncLiveStatus(true);
+            engine._mockLive = false;
+            engine.syncLiveStatus(false);
+            if (engine.getStateSnapshot().next_scheduled_restart_at_ts !== 0) {
+                throw new Error('Expected next_scheduled_restart_at_ts === 0 after manual stop');
+            }
+
+            console.log('SCHEDULED_SAFE_RESTART_JS_PASSED');
+        }, 120);
+        """
+        res = subprocess.run(["node", "-e", script], capture_output=True, text=True)
+        self.assertIn(
+            "SCHEDULED_SAFE_RESTART_JS_PASSED",
+            res.stdout,
+            f"Scheduled safe restart JS test failed: {res.stderr}\n{res.stdout}",
+        )
+
 
 if __name__ == "__main__":
     unittest.main()

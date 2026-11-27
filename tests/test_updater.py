@@ -178,6 +178,27 @@ class TestUpdaterAndPackager(unittest.TestCase):
         self.assertIn("def _on_publish_update_click", gui_src)
         self.assertIn("def _restart_self_after_update", gui_src)
 
+    def test_gui_responsive_laptop_window_size_and_scrollable_layout(self):
+        import tiktok_auto_restart as gui_mod
+
+        self.assertTrue(hasattr(gui_mod, "compute_adaptive_window_geometry"))
+        # 1366x768 laptop screen: must fit comfortably above taskbar!
+        w_lap, h_lap, x_lap, y_lap = gui_mod.compute_adaptive_window_geometry(1366, 768)
+        self.assertLessEqual(w_lap, 940)
+        self.assertLessEqual(h_lap, 680)
+        self.assertGreaterEqual(x_lap, 0)
+        self.assertGreaterEqual(y_lap, 0)
+
+        # 1920x1080 desktop screen: comfortable large size
+        w_desk, h_desk, _, _ = gui_mod.compute_adaptive_window_geometry(1920, 1080)
+        self.assertEqual(w_desk, 940)
+        self.assertGreaterEqual(h_desk, 800)
+
+        gui_src = (Path(__file__).resolve().parent.parent / "tiktok_auto_restart.py").read_text(encoding="utf-8")
+        self.assertNotIn("minsize(860, 760)", gui_src)
+        self.assertIn("self.main_canvas", gui_src)
+        self.assertIn("SetProcessDpiAwareness", gui_src)
+
 
 if __name__ == "__main__":
     unittest.main()

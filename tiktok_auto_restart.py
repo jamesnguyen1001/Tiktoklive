@@ -1,4 +1,5 @@
 import argparse
+import ctypes
 import os
 import subprocess
 import sys
@@ -62,6 +63,30 @@ STATUS_LABELS_VI = {
 }
 
 
+def enable_windows_dpi_awareness() -> None:
+    """Prevent Windows 10/11 125%-150% laptop scaling from blowing up the Tkinter window."""
+    if os.name != "nt":
+        return
+    try:
+        ctypes.windll.shcore.SetProcessDpiAwareness(1)
+    except Exception:
+        try:
+            ctypes.windll.user32.SetProcessDPIAware()
+        except Exception:
+            pass
+
+
+def compute_adaptive_window_geometry(screen_w: int, screen_h: int) -> tuple[int, int, int, int]:
+    """Compute comfortable window (w, h, x, y) that fits both 1366x768 laptops and 1080p+ desktops."""
+    sw = max(800, int(screen_w or 1366))
+    sh = max(600, int(screen_h or 768))
+    w = min(940, max(640, int(sw * 0.90)))
+    h = min(840, max(500, int(sh * 0.85)))
+    x = max(0, (sw - w) // 2)
+    y = max(0, (sh - h - 40) // 2)
+    return w, h, x, y
+
+
 class TikTokAutoRestartApp:
     def __init__(self, root: tk.Tk):
         self.root = root
@@ -70,8 +95,13 @@ class TikTokAutoRestartApp:
         self._update_busy = False
         ver_str = self.local_version_info.get("version", "2.3.0")
         self.root.title(f"TikTok LIVE Studio - Auto Restart, Kho Video & Tương Tác Chat (v{ver_str} Multi-VM)")
-        self.root.geometry("940x860")
-        self.root.minsize(860, 760)
+        w, h, x, y = compute_adaptive_window_geometry(
+            self.root.winfo_screenwidth(),
+            self.root.winfo_screenheight(),
+        )
+        self.root.geometry(f"{w}x{h}+{x}+{y}")
+        self.root.minsize(600, 440)
+        self.root.resizable(True, True)
         self.root.configure(bg="#12141c")
 
         self.appdata_dir = get_appdata_dir()
@@ -183,8 +213,61 @@ class TikTokAutoRestartApp:
             )
             self.btn_publish_update.pack(side=tk.RIGHT, padx=(0, 8))
 
+        # Scrollable main body container so laptops (1366x768 / 125%-150% DPI) can shrink & scroll smoothly
+        body_outer = ttk.Frame(self.root, style="TFrame")
+        body_outer.pack(fill=tk.BOTH, expand=True)
+
+        self.main_canvas = tk.Canvas(
+            body_outer,
+            bg="#12141c",
+            highlightthickness=0,
+            bd=0,
+        )
+        v_scroll = ttk.Scrollbar(body_outer, orient=tk.VERTICAL, command=self.main_canvas.yview)
+        self.main_canvas.configure(yscrollcommand=v_scroll.set)
+        v_scroll.pack(side=tk.RIGHT, fill=tk.Y)
+        self.main_canvas.pack(side=tk.LEFT, fill=tk.BOTH, expand=True)
+
+        self.content_frame = ttk.Frame(self.main_canvas, style="TFrame")
+        self._canvas_window_id = self.main_canvas.create_window(
+            (0, 0),
+            window=self.content_frame,
+            anchor="nw",
+        )
+
+        def _sync_scroll_layout(_event=None):
+            try:
+                canvas_w = max(self.main_canvas.winfo_width(), 580)
+                canvas_h = self.main_canvas.winfo_height()
+                req_h = self.content_frame.winfo_reqheight()
+                self.main_canvas.itemconfigure(
+                    self._canvas_window_id,
+                    width=canvas_w,
+                    height=max(canvas_h, req_h),
+                )
+                self.main_canvas.configure(scrollregion=self.main_canvas.bbox("all"))
+            except Exception:
+                pass
+
+        self.content_frame.bind("<Configure>", _sync_scroll_layout)
+        self.main_canvas.bind("<Configure>", _sync_scroll_layout)
+
+        def _on_mousewheel(event):
+            try:
+                w = event.widget
+                if isinstance(w, tk.Text):
+                    return
+                if self.content_frame.winfo_reqheight() <= self.main_canvas.winfo_height():
+                    return
+                step = -1 if event.delta > 0 else 1
+                self.main_canvas.yview_scroll(step * 3, "units")
+            except Exception:
+                pass
+
+        self.root.bind_all("<MouseWheel>", _on_mousewheel)
+
         # 1. Path & Hook Installation Card
-        card_hook = ttk.Frame(self.root, style="Card.TFrame", padding=12)
+        card_hook = ttk.Frame(self.content_frame, style="Card.TFrame", padding=12)
         card_hook.pack(fill=tk.X, padx=16, pady=6)
 
         ttk.Label(card_hook, text="1. Đường dẫn TikTok LIVE Studio & Trạng thái Hook (Tương thích mọi máy & VM)", style="Section.TLabel").pack(anchor=tk.W)
@@ -269,7 +352,7 @@ class TikTokAutoRestartApp:
         ).pack(side=tk.LEFT)
 
         # 2. Live Status & Real-time Countdown Card
-        card_state = ttk.Frame(self.root, style="Card.TFrame", padding=12)
+        card_state = ttk.Frame(self.content_frame, style="Card.TFrame", padding=12)
         card_state.pack(fill=tk.X, padx=16, pady=6)
 
         ttk.Label(card_state, text="2. Trạng thái Hoạt động Thời gian thực (Ẩn/Minimize cửa sổ vẫn chạy 100%)", style="Section.TLabel").pack(anchor=tk.W)
@@ -366,7 +449,7 @@ class TikTokAutoRestartApp:
         ).pack(side=tk.LEFT)
 
         # 3. Configuration & Circuit Breaker & Telegram Card
-        card_cfg = ttk.Frame(self.root, style="Card.TFrame", padding=12)
+        card_cfg = ttk.Frame(self.content_frame, style="Card.TFrame", padding=12)
         card_cfg.pack(fill=tk.X, padx=16, pady=6)
 
         ttk.Label(card_cfg, text="3. Cấu hình Thời gian nghỉ (30s), Cầu chì Bảo vệ Kênh & Cảnh báo Telegram (Multi-VM)", style="Section.TLabel").pack(anchor=tk.W)
@@ -471,6 +554,62 @@ class TikTokAutoRestartApp:
             command=self._save_config_from_ui,
         ).pack(side=tk.LEFT)
 
+        row2c = ttk.Frame(card_cfg, style="Card.TFrame")
+        row2c.pack(fill=tk.X, pady=(0, 4))
+        self.var_sched_restart_enabled = tk.BooleanVar(
+            value=bool(self.config.get("scheduled_restart_enabled", False))
+        )
+        tk.Checkbutton(
+            row2c,
+            text="Chủ động tắt & phát lại định kỳ an toàn (ngẫu nhiên): Từ",
+            variable=self.var_sched_restart_enabled,
+            bg="#1b1e2b",
+            fg="#00f2ea",
+            selectcolor="#262a3b",
+            activebackground="#1b1e2b",
+            activeforeground="#00f2ea",
+            font=("Segoe UI", 9, "bold"),
+            command=self._save_config_from_ui,
+        ).pack(side=tk.LEFT, padx=(0, 4))
+
+        self.var_sched_restart_min = tk.StringVar(
+            value=str(self.config.get("scheduled_restart_min_min", 30))
+        )
+        tk.Entry(
+            row2c,
+            textvariable=self.var_sched_restart_min,
+            width=4,
+            bg="#262a3b",
+            fg="#fff",
+            insertbackground="#fff",
+            relief=tk.FLAT,
+        ).pack(side=tk.LEFT, padx=2, ipady=2)
+
+        ttk.Label(row2c, text="đến").pack(side=tk.LEFT, padx=2)
+        self.var_sched_restart_max = tk.StringVar(
+            value=str(self.config.get("scheduled_restart_max_min", 40))
+        )
+        tk.Entry(
+            row2c,
+            textvariable=self.var_sched_restart_max,
+            width=4,
+            bg="#262a3b",
+            fg="#fff",
+            insertbackground="#fff",
+            relief=tk.FLAT,
+        ).pack(side=tk.LEFT, padx=2, ipady=2)
+        ttk.Label(row2c, text="phút").pack(side=tk.LEFT, padx=(2, 10))
+
+        self.lbl_scheduled_restart = tk.Label(
+            row2c,
+            text="",
+            bg="#1b1e2b",
+            fg="#ffb800",
+            font=("Segoe UI", 9, "bold"),
+            anchor="w",
+        )
+        self.lbl_scheduled_restart.pack(side=tk.LEFT, fill=tk.X, expand=True)
+
         row3 = ttk.Frame(card_cfg, style="Card.TFrame")
         row3.pack(fill=tk.X, pady=(4, 2))
 
@@ -534,7 +673,7 @@ class TikTokAutoRestartApp:
         ).pack(side=tk.RIGHT)
 
         # Lower 3-Tab Notebook: Tab 1 (Video Library & Logs) | Tab 2 (Auto-Chat) | Tab 3 (Live Marquee)
-        self.notebook = ttk.Notebook(self.root)
+        self.notebook = ttk.Notebook(self.content_frame)
         self.notebook.pack(fill=tk.BOTH, expand=True, padx=16, pady=(6, 12))
 
         tab_video_logs = ttk.Frame(self.notebook, style="TFrame")
@@ -1349,6 +1488,14 @@ class TikTokAutoRestartApp:
             vid_periodic_min = max(1, int(self.var_video_periodic_min.get().strip()))
         except ValueError:
             vid_periodic_min = 40
+        try:
+            sched_min = max(5, int(self.var_sched_restart_min.get().strip()))
+        except ValueError:
+            sched_min = 30
+        try:
+            sched_max = max(sched_min, int(self.var_sched_restart_max.get().strip()))
+        except ValueError:
+            sched_max = max(sched_min, 40)
 
         greetings = parse_greeting_list(self.var_chat_greetings.get())
         chat_messages = parse_comment_lines(self.txt_chat_messages.get("1.0", tk.END))
@@ -1377,6 +1524,9 @@ class TikTokAutoRestartApp:
                 "auto_rehook": bool(self.var_auto_rehook.get()),
                 "disable_allow_gifts_before_live": bool(self.var_disable_allow_gifts.get()),
                 "enable_auto_post_before_live": bool(self.var_enable_auto_post.get()),
+                "scheduled_restart_enabled": bool(self.var_sched_restart_enabled.get()),
+                "scheduled_restart_min_min": sched_min,
+                "scheduled_restart_max_min": sched_max,
                 "machine_name": self.var_machine.get().strip() or "PC-LIVE",
                 "telegram_bot_token": self.var_tg_token.get().strip(),
                 "telegram_chat_id": self.var_tg_chat.get().strip(),
@@ -1871,6 +2021,16 @@ class TikTokAutoRestartApp:
             else:
                 self.lbl_video_next_switch.configure(text="", fg="#9ea4b8")
 
+            next_sched_ts = state.get("next_scheduled_restart_at_ts", 0) or 0
+            if next_sched_ts > 0 and status == "LIVE":
+                rem_sched = max(0, int((next_sched_ts - time.time() * 1000) / 1000))
+                sm, ss = divmod(rem_sched, 60)
+                self.lbl_scheduled_restart.configure(text=f"⏱ Chủ động phát lại sau: {sm}p {ss:02d}s", fg="#ffb800")
+            elif self.config.get("scheduled_restart_enabled"):
+                self.lbl_scheduled_restart.configure(text="⏱ Đang chờ lên LIVE...", fg="#9ea4b8")
+            else:
+                self.lbl_scheduled_restart.configure(text="", fg="#9ea4b8")
+
             # Update Auto-Chat live status
             chat_cnt = state.get("chat_sent_count", 0)
             last_chat = state.get("last_chat_text", "")
@@ -1959,6 +2119,7 @@ def main():
             print("Install result:", res)
         return
 
+    enable_windows_dpi_awareness()
     root = tk.Tk()
     TikTokAutoRestartApp(root)
     root.mainloop()
