@@ -1223,6 +1223,70 @@ class TestHookLogic(unittest.TestCase):
         self.assertEqual(res.returncode, 0, msg=res.stdout + "\n" + res.stderr)
         self.assertIn("MAIN_WORLD_ISOLATED_E2E_OK", res.stdout)
 
+    def test_manual_start_and_stop_live_commands(self):
+        hook_js = Path(__file__).resolve().parent.parent / "hook" / "auto_restart_hook.js"
+        script = r"""
+        const assert = require('assert');
+        const fs = require('fs');
+        const core = require(process.argv[1]);
+
+        let live = false;
+        let startCalls = 0;
+        let stopCalls = 0;
+        let giftCalls = 0;
+        let postCalls = 0;
+        const events = [];
+
+        const engine = new core.AutoRestartEngine({
+            config: {
+                enabled: true,
+                disable_allow_gifts_before_live: true,
+                enable_auto_post_before_live: true
+            },
+            isLiveFn: () => live,
+            startLiveFn: () => { startCalls++; live = true; },
+            stopLiveFn: () => { stopCalls++; live = false; },
+            disableAllowGiftsFn: () => { giftCalls++; },
+            enableAutoPostFn: () => { postCalls++; },
+            onLogEvent: (t, m) => events.push({ t, m }),
+            onStateChange: () => {}
+        });
+
+        // Manual start from PAUSED_GOAL should unlock, apply pre-LIVE settings, and start stream
+        engine.state = 'PAUSED_GOAL';
+        const started = engine.manualStartLive();
+        assert.strictEqual(started, true);
+        assert.strictEqual(startCalls, 1);
+        assert.strictEqual(giftCalls, 1);
+        assert.strictEqual(postCalls, 1);
+        assert(events.some((e) => e.t === 'MANUAL_START_LIVE'));
+
+        // Sync LIVE then manual stop -> goes to IDLE (never restarts!)
+        engine.syncLiveStatus(true);
+        assert.strictEqual(engine.state, 'LIVE');
+        const stopped = engine.manualStopLive();
+        assert.strictEqual(stopped, true);
+        assert.strictEqual(stopCalls, 1);
+        assert.strictEqual(engine.state, 'IDLE');
+        assert.strictEqual(engine.countdownRemaining, 0);
+        assert(events.some((e) => e.t === 'MANUAL_STOP_LIVE'));
+
+        // Verify Main World IPC command handlers exist
+        const src = fs.readFileSync(process.argv[1], 'utf8');
+        assert(src.includes("cmd === 'START_LIVE'"), 'Missing START_LIVE command handler');
+        assert(src.includes("cmd === 'STOP_LIVE'"), 'Missing STOP_LIVE command handler');
+        console.log('MANUAL_START_STOP_LIVE_OK');
+        """
+        res = subprocess.run(
+            ["node", "-e", script, str(hook_js)],
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            check=False,
+        )
+        self.assertEqual(res.returncode, 0, msg=res.stdout + "\n" + res.stderr)
+        self.assertIn("MANUAL_START_STOP_LIVE_OK", res.stdout)
+
 
 if __name__ == "__main__":
     unittest.main()

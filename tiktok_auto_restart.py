@@ -140,6 +140,7 @@ class TikTokAutoRestartApp:
         self._last_event_sig = None
         self._last_proc_check_ts = 0.0
         self._last_studio_running = False
+        self._active_is_live = False
         self._last_video_summary_ts = 0.0
         self._tg_token_visible = False
 
@@ -544,14 +545,28 @@ class TikTokAutoRestartApp:
         action_row = ttk.Frame(card_state, style="Card.TFrame")
         action_row.pack(fill=tk.X, pady=(8, 0))
 
-        tk.Button(
+        self.btn_toggle_live_main = tk.Button(
             action_row,
-            text="🚀 TEST TẮT LIVE & PHÁT LẠI NGAY (Nghỉ 30s)",
-            command=self._on_test_restart_click,
+            text="🔴 Phát LIVE",
+            command=self._on_toggle_live_main_click,
             bg="#fe2c55",
             fg="#ffffff",
             relief=tk.FLAT,
             padx=14,
+            pady=5,
+            cursor="hand2",
+            font=("Segoe UI", 9, "bold"),
+        )
+        self.btn_toggle_live_main.pack(side=tk.LEFT, padx=(0, 8))
+
+        tk.Button(
+            action_row,
+            text="🚀 TEST TẮT LIVE & PHÁT LẠI NGAY (Nghỉ 30s)",
+            command=self._on_test_restart_click,
+            bg="#d97706",
+            fg="#ffffff",
+            relief=tk.FLAT,
+            padx=12,
             pady=5,
             cursor="hand2",
             font=("Segoe UI", 9, "bold"),
@@ -1654,6 +1669,30 @@ class TikTokAutoRestartApp:
         ):
             self._perform_restart_studio()
 
+    def _on_toggle_live_main_click(self):
+        self._save_config_from_ui()
+        if self._active_is_live:
+            if hasattr(self, "multi_profile_ctrl"):
+                self.multi_profile_ctrl._cancel_pending_auto_live(self.active_profile_id)
+            self.watcher.issue_command("STOP_LIVE")
+            append_event_log(
+                self.ipc_dir,
+                "USER_STOP_LIVE",
+                f"Đã gửi lệnh Dừng LIVE tới '{self.active_profile_label}'.",
+                {},
+            )
+        else:
+            if hasattr(self, "multi_profile_ctrl"):
+                self.multi_profile_ctrl.start_live_or_launch(self.active_profile_id)
+            else:
+                self.watcher.issue_command("START_LIVE")
+                append_event_log(
+                    self.ipc_dir,
+                    "USER_START_LIVE",
+                    f"Đã gửi lệnh Phát LIVE tới '{self.active_profile_label}'.",
+                    {},
+                )
+
     def _on_reset_breaker_click(self):
         self.watcher.issue_command("RESET_BREAKER")
         if hasattr(self, "multi_profile_ctrl"):
@@ -2479,6 +2518,18 @@ class TikTokAutoRestartApp:
                 label_text = f"{label_text} — {reason}"
 
             self.state_banner.configure(text=label_text, fg=color)
+            self._active_is_live = status == "LIVE" or bool(state.get("is_live"))
+            if hasattr(self, "btn_toggle_live_main"):
+                is_pending_launch = (
+                    hasattr(self, "multi_profile_ctrl")
+                    and self.active_profile_id in self.multi_profile_ctrl._pending_auto_live
+                )
+                if is_pending_launch:
+                    self.btn_toggle_live_main.configure(text="⏳ Đang mở Studio...", bg="#fb8c00")
+                elif self._active_is_live:
+                    self.btn_toggle_live_main.configure(text="⏹ Dừng LIVE", bg="#b91c1c")
+                else:
+                    self.btn_toggle_live_main.configure(text="🔴 Phát LIVE", bg="#fe2c55")
             self.lbl_countdown.configure(text=f"⏱ Đếm ngược: {state.get('countdown_remaining', 0)}s")
             self.lbl_restarts.configure(
                 text=f"🔁 Tổng lần phát lại: {state.get('restart_count_total', 0)} (Trong 1h qua: {state.get('restarts_last_hour', 0)})"

@@ -69,6 +69,52 @@ def _fmt_metric(val: Any) -> str:
     return str(n)
 
 
+def wait_for_hook_and_start_live(
+    ipc_dir: Path,
+    launch_ts_ms: int,
+    issue_start_fn: Callable[[], Any],
+    timeout_sec: float = 45.0,
+    poll_interval_sec: float = 1.0,
+    settle_sec: float = 4.0,
+    sleep_fn: Callable[[float], Any] = time.sleep,
+    cancel_event: threading.Event | None = None,
+) -> tuple[bool, str]:
+    """Wait until the launched Studio's Hook writes a fresh state.json heartbeat, then issue START_LIVE."""
+    state_file = Path(ipc_dir) / "state.json"
+    elapsed = 0.0
+    step = max(0.05, float(poll_interval_sec))
+    limit = max(step, float(timeout_sec))
+
+    while elapsed < limit:
+        if cancel_event is not None and cancel_event.is_set():
+            return False, "Đã hủy chờ tự động Phát LIVE."
+        st = safe_read_json(state_file, default={})
+        try:
+            updated_ts = int(st.get("last_updated_ts") or 0)
+        except (TypeError, ValueError):
+            updated_ts = 0
+        if updated_ts >= int(launch_ts_ms):
+            # Give Studio a brief settle window so scene & Go LIVE button finish initializing
+            rem_settle = max(0.0, float(settle_sec))
+            while rem_settle > 0:
+                if cancel_event is not None and cancel_event.is_set():
+                    return False, "Đã hủy chờ tự động Phát LIVE."
+                chunk = min(0.5, rem_settle)
+                sleep_fn(chunk)
+                rem_settle -= chunk
+            if cancel_event is not None and cancel_event.is_set():
+                return False, "Đã hủy chờ tự động Phát LIVE."
+            latest = safe_read_json(state_file, default={})
+            if str(latest.get("status") or "") == "LIVE" or bool(latest.get("is_live")):
+                return True, "TikTok LIVE Studio đã mở và đang LIVE."
+            issue_start_fn()
+            return True, "Đã mở Studio & nạp Hook -> Tự động bấm Phát LIVE thành công!"
+        sleep_fn(step)
+        elapsed += step
+
+    return False, "Đã mở Studio nhưng chưa thấy tín hiệu Hook sau thời gian chờ (kiểm tra đã gắn Hook / đăng nhập chưa)."
+
+
 class ProfileDialog(tk.Toplevel):
     """Modal dialog to create or edit a TikTok LIVE Studio profile + proxy + dedicated video folder."""
 
@@ -384,6 +430,8 @@ class MultiProfileTabController:
         self._cards: dict[int, dict[str, Any]] = {}
         self._channel_ids: dict[int, str] = {}
         self._follower_counts: dict[int, int] = {}
+        self._is_live_map: dict[int, bool] = {}
+        self._pending_auto_live: dict[int, threading.Event] = {}
         self._poll_busy = False
         self._closing = False
         self._last_overlay_hide = 0.0
@@ -654,15 +702,16 @@ class MultiProfileTabController:
             b.pack(side=tk.LEFT, padx=(0, 4))
             return b
 
+        btn_live = _b(btns, "🔴 Phát LIVE", lambda pid=p_id: self._toggle_live(pid), "#fe2c55", "#ffffff")
         if is_default:
-            _b(btns, "▶ Mở", self._open_original, C_GREEN)
-            _b(btns, "⏹ Tắt", self._stop_original, C_RED)
+            _b(btns, "▶ Mở App", self._open_original, C_GREEN)
+            _b(btns, "✖ Đóng App", self._stop_original, C_RED)
         else:
-            _b(btns, "▶ Mở", lambda pid=p_id: self._launch_profile(pid), C_GREEN)
-            _b(btns, "⏹ Tắt", lambda pid=p_id: self._stop_profile(pid), C_RED)
+            _b(btns, "▶ Mở App", lambda pid=p_id: self._launch_profile(pid), C_GREEN)
+            _b(btns, "✖ Đóng App", lambda pid=p_id: self._stop_profile(pid), C_RED)
 
-        _b(btns, "🔄 Test", lambda pid=p_id: self._send_cmd(pid, "TEST_RESTART"), C_AMBER)
-        _b(btns, "🌐 Kênh", lambda pid=p_id: self._open_channel(pid), C_BORDER, C_SEL)
+        _b(btns, "🔄", lambda pid=p_id: self._send_cmd(pid, "TEST_RESTART"), C_AMBER)
+        _b(btns, "🌐", lambda pid=p_id: self._open_channel(pid), C_BORDER, C_SEL)
 
         if not is_default:
             btns_row2 = tk.Frame(card, bg=C_CARD)
@@ -687,6 +736,7 @@ class MultiProfileTabController:
             "lbl_alert": lbl_alert,
             "lbl_timer": lbl_timer,
             "btns": btns,
+            "btn_live": btn_live,
         }
 
     def _select_profile(self, p_id: int) -> None:
@@ -796,7 +846,13 @@ class MultiProfileTabController:
 
         threading.Thread(target=_w, daemon=True).start()
 
+    def _cancel_pending_auto_live(self, p_id: int) -> None:
+        ev = self._pending_auto_live.pop(int(p_id), None)
+        if ev is not None:
+            ev.set()
+
     def _stop_profile(self, p_id: int) -> None:
+        self._cancel_pending_auto_live(p_id)
         self.timers.cancel(p_id)
         self._set_status(f"⏳ Đang đóng Profile #{p_id}...")
 
@@ -808,6 +864,8 @@ class MultiProfileTabController:
         threading.Thread(target=_w, daemon=True).start()
 
     def _stop_all(self) -> None:
+        for pid in list(self._pending_auto_live.keys()):
+            self._cancel_pending_auto_live(pid)
         for pid in list(self.timers.active_ids()):
             self.timers.cancel(pid)
         self._set_status("⏳ Đang đóng toàn bộ TikTok LIVE Studio...")
@@ -826,6 +884,7 @@ class MultiProfileTabController:
         ).start()
 
     def _stop_original(self) -> None:
+        self._cancel_pending_auto_live(0)
         threading.Thread(
             target=lambda: self.root.after(0, lambda: self._set_status(self.manager.stop_original_studio()[1])),
             daemon=True,
@@ -885,6 +944,96 @@ class MultiProfileTabController:
             self.root.destroy()
         else:
             self._set_status("Đã hủy yêu cầu chạy quyền Admin.")
+
+    def start_live_or_launch(self, p_id: int) -> None:
+        """Start LIVE immediately if Studio is running; otherwise auto-launch Studio, wait for Hook, and go LIVE."""
+        pid = int(p_id)
+        if pid == 0:
+            ipc, logs = self._default_ipc_and_logs()
+            label = "Studio Gốc"
+        else:
+            prof = self.manager.get_profile(pid)
+            if not prof:
+                return
+            ipc, logs = prof.ipc_dir, prof.logs_dir
+            label = prof.name
+
+        self.follower_goals.clear_profile(f"p_{pid}")
+
+        if pid in self._pending_auto_live:
+            self._set_status(f"⏳ '{label}' đang mở & chờ nạp Hook để tự Phát LIVE...")
+            return
+
+        orig_running, running_ids = self.manager.get_running_status_snapshot()
+        is_running = orig_running if pid == 0 else (pid in running_ids)
+        if is_running:
+            self._send_cmd(pid, "START_LIVE")
+            return
+
+        cancel_ev = threading.Event()
+        self._pending_auto_live[pid] = cancel_ev
+        wd = self._cards.get(pid)
+        if wd and wd.get("btn_live"):
+            try:
+                wd["btn_live"].configure(text="⏳ Đang mở...", bg=C_AMBER)
+            except Exception:
+                pass
+        self._set_status(f"⏳ '{label}' chưa mở -> Đang tự động mở app & chờ nạp Hook để Phát LIVE...")
+        append_event_log(
+            ipc,
+            "AUTO_LAUNCH_FOR_LIVE",
+            f"'{label}' chưa mở -> Tự động khởi chạy TikTok LIVE Studio rồi tự bật Phát LIVE.",
+            {},
+        )
+
+        def _worker() -> None:
+            try:
+                launch_ts_ms = int(time.time() * 1000)
+                if pid == 0:
+                    ok_launch, launch_msg = self.manager.launch_original_studio()
+                else:
+                    ok_launch, launch_msg = self.manager.launch_profile(pid)
+                if not ok_launch:
+                    append_event_log(ipc, "AUTO_LAUNCH_ERROR", f"Không thể mở '{label}': {launch_msg}", {})
+                    if not self._closing:
+                        self.root.after(0, lambda m=launch_msg: self._after_launch(False, m))
+                    return
+
+                def _issue_start() -> None:
+                    self.monitor.get_watcher(f"p_{pid}", label, ipc, logs).issue_command("START_LIVE")
+                    append_event_log(
+                        ipc,
+                        "USER_START_LIVE",
+                        f"'{label}' đã mở & nạp Hook xong -> Đã tự động gửi lệnh Phát LIVE!",
+                        {},
+                    )
+
+                ok_live, res_msg = wait_for_hook_and_start_live(
+                    ipc_dir=ipc,
+                    launch_ts_ms=launch_ts_ms,
+                    issue_start_fn=_issue_start,
+                    timeout_sec=45.0,
+                    poll_interval_sec=1.0,
+                    settle_sec=4.0,
+                    cancel_event=cancel_ev,
+                )
+                if not ok_live and not cancel_ev.is_set():
+                    append_event_log(ipc, "AUTO_LAUNCH_LIVE_TIMEOUT", res_msg, {})
+                if not self._closing:
+                    self.root.after(0, lambda m=f"[{label}] {res_msg}": self._set_status(m))
+            finally:
+                if self._pending_auto_live.get(pid) is cancel_ev:
+                    self._pending_auto_live.pop(pid, None)
+
+        threading.Thread(target=_worker, daemon=True).start()
+
+    def _toggle_live(self, p_id: int) -> None:
+        is_live = bool(self._is_live_map.get(p_id, False))
+        if is_live:
+            self._cancel_pending_auto_live(p_id)
+            self._send_cmd(p_id, "STOP_LIVE")
+        else:
+            self.start_live_or_launch(p_id)
 
     def _send_cmd(self, p_id: int, cmd: str) -> None:
         if p_id == 0:
@@ -1127,6 +1276,16 @@ class MultiProfileTabController:
             st = states.get(pid) or {}
             cfg = cfgs.get(pid) or {}
             ar_status = str(st.get("status") or "IDLE")
+            is_live_now = ar_status == "LIVE" or bool(st.get("is_live"))
+            self._is_live_map[pid] = is_live_now
+            btn_live = wd.get("btn_live")
+            if btn_live:
+                if pid in self._pending_auto_live:
+                    btn_live.configure(text="⏳ Đang mở...", bg=C_AMBER)
+                elif is_live_now:
+                    btn_live.configure(text="⏹ Dừng LIVE", bg="#b91c1c")
+                else:
+                    btn_live.configure(text="🔴 Phát LIVE", bg="#fe2c55")
             rcnt = int(st.get("restart_count_total") or 0)
             if ar_status == "PAUSED_GOAL":
                 wd["lbl_ar"].configure(text="🎯 ĐẠT MỤC TIÊU", fg=C_GREEN)

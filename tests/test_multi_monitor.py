@@ -155,6 +155,89 @@ class TestMultiMonitor(unittest.TestCase):
         self.assertIn("btn_edit_profile_proxy", gui_src)
         self.assertIn("def _on_edit_active_profile_click(", gui_src)
 
+    def test_start_stop_live_toggle_buttons_on_cards_and_main_panel(self):
+        repo = Path(__file__).resolve().parent.parent
+        mp_src = (repo / "core" / "multi_profile_ui.py").read_text(encoding="utf-8")
+        gui_src = (repo / "tiktok_auto_restart.py").read_text(encoding="utf-8")
+
+        # Profile cards have dynamic Start/Stop LIVE button + clear Open/Close App labels
+        self.assertIn("btn_live", mp_src)
+        self.assertIn("def _toggle_live(", mp_src)
+        self.assertIn("START_LIVE", mp_src)
+        self.assertIn("STOP_LIVE", mp_src)
+        self.assertIn("Phát LIVE", mp_src)
+        self.assertIn("Dừng LIVE", mp_src)
+
+        # Right panel also has quick Start/Stop LIVE toggle button
+        self.assertIn("btn_toggle_live_main", gui_src)
+        self.assertIn("def _on_toggle_live_main_click(", gui_src)
+        self.assertIn("START_LIVE", gui_src)
+        self.assertIn("STOP_LIVE", gui_src)
+
+    def test_start_live_when_closed_auto_launches_and_waits_for_hook(self):
+        import threading
+        import time as _time
+        from core.multi_profile_ui import wait_for_hook_and_start_live
+
+        with tempfile.TemporaryDirectory() as td:
+            ipc = Path(td) / "ipc"
+            ipc.mkdir()
+            launch_ts_ms = int(_time.time() * 1000)
+
+            # Write stale state.json from BEFORE launch
+            (ipc / "state.json").write_text(
+                json.dumps({"status": "IDLE", "last_updated_ts": launch_ts_ms - 60_000}),
+                encoding="utf-8",
+            )
+
+            issued: list[str] = []
+            polls = {"n": 0}
+
+            def fake_sleep(_sec: float) -> None:
+                polls["n"] += 1
+                if polls["n"] == 2:
+                    # Simulate Hook booting and writing fresh heartbeat!
+                    (ipc / "state.json").write_text(
+                        json.dumps({"status": "IDLE", "is_live": False, "last_updated_ts": launch_ts_ms + 500}),
+                        encoding="utf-8",
+                    )
+
+            ok, _msg = wait_for_hook_and_start_live(
+                ipc_dir=ipc,
+                launch_ts_ms=launch_ts_ms,
+                issue_start_fn=lambda: issued.append("START_LIVE"),
+                timeout_sec=10.0,
+                poll_interval_sec=0.5,
+                settle_sec=0.1,
+                sleep_fn=fake_sleep,
+            )
+            self.assertTrue(ok)
+            self.assertEqual(issued, ["START_LIVE"])
+
+            # Cancelled mid-wait must NOT issue START_LIVE
+            issued.clear()
+            cancel_ev = threading.Event()
+            cancel_ev.set()
+            ok_cancel, _ = wait_for_hook_and_start_live(
+                ipc_dir=ipc,
+                launch_ts_ms=launch_ts_ms + 999999,
+                issue_start_fn=lambda: issued.append("START_LIVE"),
+                timeout_sec=5.0,
+                poll_interval_sec=0.5,
+                settle_sec=0.0,
+                sleep_fn=lambda _s: None,
+                cancel_event=cancel_ev,
+            )
+            self.assertFalse(ok_cancel)
+            self.assertEqual(issued, [])
+
+        # Verify UI wiring in multi_profile_ui.py and tiktok_auto_restart.py
+        repo = Path(__file__).resolve().parent.parent
+        mp_src = (repo / "core" / "multi_profile_ui.py").read_text(encoding="utf-8")
+        gui_src = (repo / "tiktok_auto_restart.py").read_text(encoding="utf-8")
+        self.assertIn("def start_live_or_launch(", mp_src)
+        self.assertIn("start_live_or_launch(", gui_src)
+
 
 if __name__ == "__main__":
     unittest.main()

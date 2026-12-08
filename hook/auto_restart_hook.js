@@ -813,6 +813,70 @@ function createCoreModule() {
       this._emitState();
     }
 
+    manualStartLive() {
+      this._clearTimers();
+      this.countdownRemaining = 0;
+      this.startRetryCount = 0;
+      this.consecutiveShortStreams = 0;
+      let liveNow = false;
+      try {
+        liveNow = Boolean(this.isLiveFn());
+      } catch (_) {}
+      if (liveNow) {
+        this.state = "LIVE";
+        this.onLogEvent("MANUAL_START_LIVE", "Phòng hiện đang phát LIVE rồi.", {});
+        this._emitState();
+        return false;
+      }
+      if (this.config.disable_allow_gifts_before_live && typeof this.disableAllowGiftsFn === "function") {
+        try {
+          this.disableAllowGiftsFn();
+        } catch (_) {}
+      }
+      if (this.config.enable_auto_post_before_live && typeof this.enableAutoPostFn === "function") {
+        try {
+          this.enableAutoPostFn();
+        } catch (_) {}
+      }
+      this.state = "STARTING";
+      this.onLogEvent("MANUAL_START_LIVE", "Người dùng bấm Phát LIVE trên màn hình -> Đang bật phát LIVE...", {});
+      this._emitState();
+      try {
+        this.startLiveFn();
+      } catch (err) {
+        this.onLogEvent("ERROR", "Lỗi khi gọi Phát LIVE thủ công: " + (err && err.message ? err.message : String(err)), {});
+      }
+      this._verifyStartTimer = setTimeout(() => {
+        if (this.state !== "STARTING") return;
+        let isNowLive = false;
+        try {
+          isNowLive = Boolean(this.isLiveFn());
+        } catch (_) {}
+        if (isNowLive) {
+          this.syncLiveStatus(true);
+        } else {
+          this.state = "IDLE";
+          this._emitState();
+        }
+      }, 12000);
+      return true;
+    }
+
+    manualStopLive() {
+      this._clearTimers();
+      this.countdownRemaining = 0;
+      this.startRetryCount = 0;
+      this.state = "IDLE";
+      this.onLogEvent("MANUAL_STOP_LIVE", "Người dùng bấm Dừng LIVE trên màn hình -> Đang tắt phiên LIVE (không tự phát lại).", {});
+      this._emitState();
+      try {
+        this.stopLiveFn();
+      } catch (err) {
+        this.onLogEvent("ERROR", "Lỗi khi gọi Dừng LIVE thủ công: " + (err && err.message ? err.message : String(err)), {});
+      }
+      return true;
+    }
+
     _clearTimers() {
       if (this._cooldownTimer) {
         clearInterval(this._cooldownTimer);
@@ -2907,6 +2971,11 @@ if (typeof process !== "undefined" && process.versions && process.versions.elect
                   const uidF = msg.payload.unique_id ? ('@' + msg.payload.unique_id) : '';
                   const r = msg.payload.reason || ('Đạt mục tiêu ' + curF + '/' + tgtF + ' follow' + (uidF ? ' (' + uidF + ')' : ''));
                   engine.triggerGoalStop(r, msg.payload);
+                } else if (cmd === 'START_LIVE') {
+                  activeRestrictionAlert = null;
+                  engine.manualStartLive();
+                } else if (cmd === 'STOP_LIVE') {
+                  engine.manualStopLive();
                 } else if (cmd === 'DISABLE_HOTKEYS') {
                   setStudioHotkeysDisabled(true);
                 } else if (cmd === 'ENABLE_HOTKEYS') {
