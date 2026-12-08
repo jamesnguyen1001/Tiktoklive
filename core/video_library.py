@@ -73,6 +73,8 @@ def pick_next_video(
     library_dir: Path | str | None,
     state_path: Path,
     rng: random.Random | None = None,
+    profile_key: str = "p_0",
+    shared_claims_path: Path | None = None,
 ) -> dict[str, Any]:
     if not library_dir:
         return {"success": False, "error": "Chưa chọn thư mục kho video"}
@@ -100,6 +102,18 @@ def pick_next_video(
         else:
             remaining = list(all_norms)
 
+    claims_doc: dict[str, Any] = {}
+    if shared_claims_path is not None:
+        claims_doc = safe_read_json(Path(shared_claims_path), default={})
+        other_claimed = {
+            _normalize_path_str(v)
+            for k, v in claims_doc.items()
+            if k != profile_key and isinstance(v, str) and v
+        }
+        unclaimed = [p for p in remaining if p not in other_claimed]
+        if unclaimed:
+            remaining = unclaimed
+
     chooser = rng or random
     chosen_norm = chooser.choice(remaining)
     chosen_path = norm_to_path[chosen_norm]
@@ -112,6 +126,10 @@ def pick_next_video(
         "last_switched_ts": int(time.time() * 1000),
     }
     atomic_write_json(Path(state_path), new_state)
+
+    if shared_claims_path is not None:
+        claims_doc[profile_key] = chosen_norm
+        atomic_write_json(Path(shared_claims_path), claims_doc)
 
     return {
         "success": True,

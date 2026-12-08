@@ -1,7 +1,9 @@
 "use strict";
 
+const HOOK_VERSION = "3.0.0";
+
 /**
- * TikTok LIVE Studio Auto-Restart Hook (v2 - Production Ready)
+ * TikTok LIVE Studio Auto-Restart Hook (v3.0.0 - Unified Multi-Profile + Content Rotation + CAPTCHA + Hotkey)
  *
  * Works in 2 environments:
  * 1) Node.js test environment (`require('./hook/auto_restart_hook.js')`) -> exports classifiers & AutoRestartEngine.
@@ -1409,7 +1411,29 @@ function createCoreModule() {
     };
   }
 
+  function resolveIpcDirFromEnvAndArgv(env, argv, pathMod) {
+    const pMod = pathMod || require("path");
+    if (env && env.TT_AUTO_RESTART_IPC_DIR && String(env.TT_AUTO_RESTART_IPC_DIR).trim()) {
+      return String(env.TT_AUTO_RESTART_IPC_DIR).trim();
+    }
+    if (Array.isArray(argv)) {
+      const udArg = argv.find((a) => typeof a === "string" && a.startsWith("--user-data-dir="));
+      if (udArg) {
+        const ud = udArg.slice("--user-data-dir=".length).replace(/^"|"$/g, "").trim();
+        if (ud) {
+          return pMod.join(ud, "auto_restart");
+        }
+      }
+    }
+    const appDataBase =
+      (env && env.APPDATA) ||
+      pMod.join((env && env.USERPROFILE) || "", "AppData", "Roaming");
+    return pMod.join(appDataBase, "TikTok LIVE Studio", "auto_restart");
+  }
+
   return {
+    HOOK_VERSION,
+    resolveIpcDirFromEnvAndArgv,
     classifyPerceptionPayload,
     classifyDomText,
     isMainStudioWindow,
@@ -1446,6 +1470,60 @@ if (typeof process !== "undefined" && process.versions && process.versions.elect
       return;
     }
 
+    // Handle floating overlay & custom notification toast windows if hide_floating_overlay is enabled
+    const _curHref = (typeof location !== "undefined" && location.href ? String(location.href) : "").toLowerCase();
+    const _isFloatingOverlay =
+      _curHref.includes("livechatfloat") ||
+      _curHref.includes("livedatafloat") ||
+      _curHref.includes("interactive-notice") ||
+      _curHref.includes("custom-notification") ||
+      (Array.isArray(process.argv) &&
+        process.argv.some((a) => typeof a === "string" && /livechatfloat|livedatafloat|interactive-notice/i.test(a)));
+
+    if (_isFloatingOverlay) {
+      const ipcDirOv = core.resolveIpcDirFromEnvAndArgv(process.env, process.argv, path);
+      const cfgPathOv = path.join(ipcDirOv, "config.json");
+      const checkAndHideOverlay = () => {
+        try {
+          if (fs.existsSync(cfgPathOv)) {
+            const cfgOv = JSON.parse(fs.readFileSync(cfgPathOv, "utf8"));
+            if (cfgOv && cfgOv.hide_floating_overlay === false) return;
+          }
+          if (typeof window !== "undefined") {
+            window.close();
+          }
+        } catch (_) {}
+      };
+      setTimeout(checkAndHideOverlay, 300);
+      setInterval(checkAndHideOverlay, 2500);
+      return;
+    }
+
+    // Detect if TikTok LIVE Studio opened a dedicated Electron BrowserWindow for CAPTCHA / VerifyCenter
+    const _isCaptchaPopupWindow =
+      /captcha|bdturing|secsdk|verify[-_.][^/]*tiktok|tiktok[^/]*\/verify/i.test(_curHref);
+    if (_isCaptchaPopupWindow) {
+      try {
+        const ipcDirCap = core.resolveIpcDirFromEnvAndArgv(process.env, process.argv, path);
+        if (!fs.existsSync(ipcDirCap)) fs.mkdirSync(ipcDirCap, { recursive: true });
+        const alertPath = path.join(ipcDirCap, "captcha_window_alert.json");
+        const tmp = `${alertPath}.${process.pid}.tmp`;
+        const payload = JSON.stringify(
+          {
+            active: true,
+            severity: "CAPTCHA",
+            reason: "captcha_window:" + _curHref.slice(0, 140),
+            detected_at: Date.now()
+          },
+          null,
+          2
+        );
+        fs.writeFileSync(tmp, payload, "utf8");
+        fs.renameSync(tmp, alertPath);
+      } catch (_) {}
+      return;
+    }
+
     // Wait until DOMContentLoaded so location.href is committed before checking WIN_MAIN identity,
     // ensuring secondary windows NEVER attach IPC listeners, poll commands.json, or overwrite state.json!
     if (typeof window === "undefined") {
@@ -1458,10 +1536,7 @@ if (typeof process !== "undefined" && process.versions && process.versions.elect
       if (!core.isMainStudioWindow()) return;
       preloadBooted = true;
 
-      const appDataBase =
-        process.env.APPDATA ||
-        path.join(process.env.USERPROFILE || "", "AppData", "Roaming");
-      const ipcDir = path.join(appDataBase, "TikTok LIVE Studio", "auto_restart");
+      const ipcDir = core.resolveIpcDirFromEnvAndArgv(process.env, process.argv, path);
       const configPath = path.join(ipcDir, "config.json");
       const statePath = path.join(ipcDir, "state.json");
       const commandsPath = path.join(ipcDir, "commands.json");
@@ -2605,8 +2680,115 @@ if (typeof process !== "undefined" && process.versions && process.versions.elect
                 }
               }
               chatEngine.onLiveStateChange(engine.state === 'LIVE');
-              postToPreload('WRITE_STATE', buildCombinedSnapshot());
+              scanDomForCaptcha();
+              const mergedSnap = buildCombinedSnapshot();
+              mergedSnap.hook_version = '${HOOK_VERSION}';
+              mergedSnap.channel_info = readChannelInfo();
+              mergedSnap.live_stats = readLiveStats(engine.state === 'LIVE', engine.liveStartedAt);
+              if (activeRestrictionAlert) mergedSnap.restriction_alert = activeRestrictionAlert;
+              postToPreload('WRITE_STATE', mergedSnap);
             }, 1500);
+
+            let activeRestrictionAlert = null;
+            let cachedChannelInfo = { unique_id: '', nickname: '', follower_count: null };
+            let lastPassportFetchTs = 0;
+            let lastCaptchaDomTriggerTs = 0;
+
+            function recordRestrictionAlert(severity, reason, rawText) {
+              activeRestrictionAlert = {
+                active: true,
+                severity: severity || 'FATAL',
+                reason: String(reason || '').slice(0, 140),
+                raw: String(rawText || '').slice(0, 240),
+                detected_at: Date.now()
+              };
+            }
+
+            function readChannelInfo() {
+              try {
+                const nickEl = document.querySelector('[class*="nickname-"]');
+                if (nickEl) {
+                  const txt = (nickEl.innerText || '').trim();
+                  if (txt && !cachedChannelInfo.nickname) cachedChannelInfo.nickname = txt;
+                }
+                const now = Date.now();
+                if (!cachedChannelInfo.unique_id && now - lastPassportFetchTs >= 60000 && typeof fetch === 'function') {
+                  lastPassportFetchTs = now;
+                  fetch('https://www.tiktok.com/passport/web/account/info/', { credentials: 'include' })
+                    .then((r) => (r && r.ok ? r.json() : null))
+                    .then((j) => {
+                      const d = j && j.data;
+                      if (!d) return;
+                      const uid = d.username || d.unique_id || d.display_id || '';
+                      if (uid && !String(uid).includes(' ')) cachedChannelInfo.unique_id = String(uid).replace(/^@/, '');
+                      if (d.screen_name) cachedChannelInfo.nickname = String(d.screen_name);
+                    })
+                    .catch(() => {});
+                }
+              } catch (_) {}
+              return Object.assign({}, cachedChannelInfo);
+            }
+
+            function readLiveStats(isLive, liveStartedAt) {
+              let duration = '--:--:--';
+              if (isLive && liveStartedAt) {
+                const sec = Math.max(0, Math.floor((Date.now() - liveStartedAt) / 1000));
+                const h = String(Math.floor(sec / 3600)).padStart(2, '0');
+                const m = String(Math.floor((sec % 3600) / 60)).padStart(2, '0');
+                const s = String(sec % 60).padStart(2, '0');
+                duration = h + ':' + m + ':' + s;
+              }
+              return { duration, viewers: null, followers: null, likes: null };
+            }
+
+            function scanDomForCaptcha() {
+              try {
+                const now = Date.now();
+                if (now - lastCaptchaDomTriggerTs < 5000) return false;
+                const els = document.querySelectorAll(
+                  'iframe[src*="captcha" i], iframe[src*="bdturing" i], iframe[src*="secsdk" i], webview[src*="captcha" i], [class*="secsdk-captcha" i], [id*="captcha" i]'
+                );
+                for (const el of els) {
+                  if (el.id === 'tt-auto-restart-pill' || (el.closest && el.closest('#tt-auto-restart-pill'))) continue;
+                  if (el.getAttribute('data-tt-ar-captcha-handled') === '1') continue;
+                  const r = el.getBoundingClientRect ? el.getBoundingClientRect() : { width: 0, height: 0 };
+                  if (r.width < 40 || r.height < 40) continue;
+                  el.setAttribute('data-tt-ar-captcha-handled', '1');
+                  lastCaptchaDomTriggerTs = now;
+                  const reason = 'captcha_dom:' + String(el.getAttribute('src') || el.id || el.className || '').slice(0, 100);
+                  recordRestrictionAlert('CAPTCHA', reason, el.innerText || '');
+                  engine.triggerFatal(reason);
+                  return true;
+                }
+              } catch (_) {}
+              return false;
+            }
+
+            function setStudioHotkeysDisabled(disabled) {
+              const flag = Boolean(disabled);
+              let applied = false;
+              try {
+                if (window.service && window.service.streamSetting && typeof window.service.streamSetting.setDisableHotkeys === 'function') {
+                  window.service.streamSetting.setDisableHotkeys(flag);
+                  applied = true;
+                }
+              } catch (_) {}
+              try {
+                if (flag) {
+                  const callMainFn = (window.electron && window.electron.callMain) || (window.api && window.api.callMain) || window.callMain;
+                  if (typeof callMainFn === 'function') {
+                    callMainFn('unregisterTopic', 'normal');
+                    applied = true;
+                  }
+                }
+              } catch (_) {}
+              postToPreload('APPEND_EVENT', {
+                eventType: flag ? 'HOTKEYS_DISABLED' : 'HOTKEYS_ENABLED',
+                message: flag ? 'Đã tắt Hotkey trực tiếp trên TikTok LIVE Studio.' : 'Đã bật lại Hotkey trên TikTok LIVE Studio.',
+                extra: { applied, disabled: flag }
+              });
+              return applied;
+            }
 
             // Listen for config and commands from Preload
             window.addEventListener('message', (ev) => {
@@ -2657,7 +2839,18 @@ if (typeof process !== "undefined" && process.versions && process.versions.elect
                 } else if (cmd === 'CANCEL_COOLDOWN') {
                   engine.cancelCooldown();
                 } else if (cmd === 'RESET_BREAKER') {
+                  activeRestrictionAlert = null;
                   engine.resetBreaker();
+                } else if (cmd === 'PAUSE_CAPTCHA') {
+                  const r = msg.payload.reason || 'Phát hiện cửa sổ Captcha';
+                  recordRestrictionAlert('CAPTCHA', r, '');
+                  engine.triggerFatal(r);
+                } else if (cmd === 'DISABLE_HOTKEYS') {
+                  setStudioHotkeysDisabled(true);
+                } else if (cmd === 'ENABLE_HOTKEYS') {
+                  setStudioHotkeysDisabled(false);
+                } else if (cmd === 'CLEAR_RESTRICTION_ALERT') {
+                  activeRestrictionAlert = null;
                 }
               }
             });

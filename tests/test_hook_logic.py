@@ -997,5 +997,53 @@ class TestHookLogic(unittest.TestCase):
         )
 
 
+    def test_v3_multi_profile_ipc_routing_and_hook_version(self):
+        hook_js = Path(__file__).resolve().parent.parent / "hook" / "auto_restart_hook.js"
+        script = r"""
+        const assert = require('assert');
+        const path = require('path');
+        const core = require(process.argv[1]);
+
+        assert.strictEqual(core.HOOK_VERSION, '3.0.0');
+        assert.strictEqual(typeof core.resolveIpcDirFromEnvAndArgv, 'function');
+
+        const envRes = core.resolveIpcDirFromEnvAndArgv(
+          { TT_AUTO_RESTART_IPC_DIR: 'C:\\tmp\\p1\\auto_restart' },
+          [],
+          path
+        );
+        assert.strictEqual(envRes, 'C:\\tmp\\p1\\auto_restart');
+
+        const argvRes = core.resolveIpcDirFromEnvAndArgv(
+          {},
+          ['--user-data-dir=C:\\tmp\\p2\\user_data'],
+          path
+        );
+        assert.strictEqual(argvRes, path.join('C:\\tmp\\p2\\user_data', 'auto_restart'));
+        console.log('V3_HOOK_OK');
+        """
+        res = subprocess.run(
+            ["node", "-e", script, str(hook_js)],
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            check=False,
+        )
+        self.assertEqual(res.returncode, 0, msg=res.stdout + "\n" + res.stderr)
+        self.assertIn("V3_HOOK_OK", res.stdout)
+
+        src = hook_js.read_text(encoding="utf-8")
+        for marker in (
+            "captcha_window_alert.json",
+            "scanDomForCaptcha",
+            "setStudioHotkeysDisabled",
+            "readChannelInfo",
+            "readLiveStats",
+            "DISABLE_HOTKEYS",
+            "PAUSE_CAPTCHA",
+        ):
+            self.assertIn(marker, src)
+
+
 if __name__ == "__main__":
     unittest.main()

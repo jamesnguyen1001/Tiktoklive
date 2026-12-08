@@ -39,6 +39,8 @@ def pick_next_title(
     titles: list[str],
     state_path: Path,
     rng: random.Random | None = None,
+    profile_key: str = "p_0",
+    shared_claims_path: Path | None = None,
 ) -> dict[str, Any]:
     """Pick the next non-repeating title using a Shuffle-Bag persisted to state_path."""
     clean_pool = [t.strip() for t in (titles or []) if isinstance(t, str) and t.strip()]
@@ -65,6 +67,16 @@ def pick_next_title(
         else:
             remaining = list(clean_pool)
 
+    claims_doc: dict[str, Any] = {}
+    if shared_claims_path is not None:
+        claims_doc = safe_read_json(Path(shared_claims_path), default={})
+        other_claimed = {
+            v for k, v in claims_doc.items() if k != profile_key and isinstance(v, str) and v
+        }
+        unclaimed = [t for t in remaining if t not in other_claimed]
+        if unclaimed:
+            remaining = unclaimed
+
     chooser = rng if rng is not None else random
     chosen = chooser.choice(remaining)
     used.append(chosen)
@@ -75,6 +87,10 @@ def pick_next_title(
         "last_switched_ts": int(time.time() * 1000),
     }
     atomic_write_json(Path(state_path), next_state)
+
+    if shared_claims_path is not None:
+        claims_doc[profile_key] = chosen
+        atomic_write_json(Path(shared_claims_path), claims_doc)
 
     return {
         "success": True,

@@ -39,6 +39,8 @@ from core.marquee_overlay import (
     DEFAULT_MARQUEE_TEMPLATE,
     MarqueeOverlayServer,
 )
+from core.multi_profile_ui import MultiProfileTabController
+from core.paths import app_data_dir
 from core.title_rotation import get_title_summary, parse_title_lines, pick_next_title
 from core.updater import (
     bump_patch_version,
@@ -96,10 +98,12 @@ class TikTokAutoRestartApp:
         self._update_busy = False
         ver_str = self.local_version_info.get("version", "2.3.0")
         self.root.title(f"TikTok LIVE Studio - Auto Restart, Kho Video & Tương Tác Chat (v{ver_str} Multi-VM)")
-        w, h, x, y = compute_adaptive_window_geometry(
-            self.root.winfo_screenwidth(),
-            self.root.winfo_screenheight(),
-        )
+        sw = self.root.winfo_screenwidth()
+        sh = self.root.winfo_screenheight()
+        w, h, x, y = compute_adaptive_window_geometry(sw, sh)
+        if sw >= 1280:
+            w = min(1260, sw - 60)
+            x = max(0, (sw - w) // 2)
         self.root.geometry(f"{w}x{h}+{x}+{y}")
         self.root.minsize(600, 440)
         self.root.resizable(True, True)
@@ -107,6 +111,8 @@ class TikTokAutoRestartApp:
 
         self.appdata_dir = get_appdata_dir()
         self.ipc_dir = get_ipc_dir(self.appdata_dir)
+        self.active_profile_id = 0
+        self.active_profile_label = "🏠 Studio Gốc (Mặc định)"
         self.config_path = self.ipc_dir / "config.json"
         self.video_state_path = self.ipc_dir / "video_state.json"
         self.title_state_path = self.ipc_dir / "title_state.json"
@@ -179,9 +185,17 @@ class TikTokAutoRestartApp:
         header_frame.pack(fill=tk.X, padx=16, pady=(12, 6))
         ttk.Label(
             header_frame,
-            text="⚡ TOOL AUTO-RESTART TIKTOK LIVE STUDIO",
+            text="⚡ TIKTOK LIVE MANAGER — ĐA LUỒNG & AUTO-RESTART",
             style="Header.TLabel",
         ).pack(side=tk.LEFT)
+        self.lbl_active_profile = tk.Label(
+            header_frame,
+            text=f"  [Đang cấu hình: {self.active_profile_label}]",
+            bg="#12141c",
+            fg="#fbbf24",
+            font=("Segoe UI", 9, "bold"),
+        )
+        self.lbl_active_profile.pack(side=tk.LEFT, padx=(8, 0))
         self.btn_update = tk.Button(
             header_frame,
             text=f"⬆️ Kiểm tra Update (v{self.local_version_info.get('version', '2.3.0')})",
@@ -216,8 +230,60 @@ class TikTokAutoRestartApp:
             )
             self.btn_publish_update.pack(side=tk.RIGHT, padx=(0, 8))
 
-        # Scrollable main body container (vertical + auto horizontal) so laptops & VMs can ALWAYS scroll to every button
-        body_outer = ttk.Frame(self.root, style="TFrame")
+        # 2-Column Master-Detail Layout: Left = Persistent Profile List | Right = Per-Profile Config & Tabs
+        self.main_paned = tk.PanedWindow(
+            self.root,
+            orient=tk.HORIZONTAL,
+            bg="#12141c",
+            sashwidth=6,
+            sashrelief=tk.FLAT,
+            bd=0,
+        )
+        self.main_paned.pack(fill=tk.BOTH, expand=True)
+
+        left_pane = tk.Frame(self.main_paned, bg="#12141c", width=410)
+        right_pane = tk.Frame(self.main_paned, bg="#12141c")
+        self.main_paned.add(left_pane, minsize=340, width=415)
+        self.main_paned.add(right_pane, minsize=500)
+
+        self.multi_profile_ctrl = MultiProfileTabController(
+            root=self.root,
+            parent_frame=left_pane,
+            hook_js_path=HOOK_JS_PATH,
+            launcher_script=Path(__file__).resolve(),
+            marquee_server=self.marquee_server,
+            on_select_profile=self._switch_active_profile,
+            on_apply_config_all=self._apply_config_to_all_profiles,
+            get_global_config=lambda: self.config,
+            get_preload_files=lambda: list(self.studio_info.get("preload_files") or []),
+        )
+
+        # Prominent per-profile banner at top of Right Pane
+        right_banner = tk.Frame(right_pane, bg="#1b1e2b", padx=12, pady=7)
+        right_banner.pack(fill=tk.X, padx=(6, 12), pady=(6, 4))
+        self.lbl_right_profile = tk.Label(
+            right_banner,
+            text=f"⚙ CẤU HÌNH RIÊNG: {self.active_profile_label}",
+            bg="#1b1e2b",
+            fg="#fbbf24",
+            font=("Segoe UI", 10, "bold"),
+        )
+        self.lbl_right_profile.pack(side=tk.LEFT)
+        tk.Button(
+            right_banner,
+            text="📋 Áp dụng tất cả Profile",
+            command=self._apply_config_to_all_profiles,
+            bg="#6d28d9",
+            fg="#ffffff",
+            relief=tk.FLAT,
+            padx=10,
+            pady=3,
+            cursor="hand2",
+            font=("Segoe UI", 8, "bold"),
+        ).pack(side=tk.RIGHT)
+
+        # Scrollable right-pane body container (vertical + auto horizontal)
+        body_outer = ttk.Frame(right_pane, style="TFrame")
         body_outer.pack(fill=tk.BOTH, expand=True)
         body_outer.grid_rowconfigure(0, weight=1)
         body_outer.grid_columnconfigure(0, weight=1)
@@ -383,9 +449,25 @@ class TikTokAutoRestartApp:
             font=("Segoe UI", 9),
         ).pack(side=tk.LEFT)
 
-        # 2. Live Status & Real-time Countdown Card
-        card_state = ttk.Frame(self.content_frame, style="Card.TFrame", padding=12)
-        card_state.pack(fill=tk.X, padx=16, pady=6)
+        # Per-Profile 5-Tab Notebook (all tabs belong strictly to the selected profile on the left!)
+        self.notebook = ttk.Notebook(self.content_frame)
+        self.notebook.pack(fill=tk.BOTH, expand=True, padx=12, pady=(6, 12))
+
+        tab_restart = ttk.Frame(self.notebook, style="TFrame")
+        tab_video_logs = ttk.Frame(self.notebook, style="TFrame")
+        tab_chat = ttk.Frame(self.notebook, style="TFrame")
+        tab_marquee = ttk.Frame(self.notebook, style="TFrame")
+        tab_titles = ttk.Frame(self.notebook, style="TFrame")
+        self.notebook.add(tab_restart, text="⚡ Auto-Restart & Trạng thái")
+        self.notebook.add(tab_video_logs, text="🎬 Kho Video & Nhật Ký")
+        self.notebook.add(tab_chat, text="💬 Tương Tác Chat Tự Động")
+        self.notebook.add(tab_marquee, text="✨ Chữ Chạy LIVE")
+        self.notebook.add(tab_titles, text="📝 Tiêu Đề LIVE")
+        self.notebook.bind("<<NotebookTabChanged>>", lambda _e: self.root.after_idle(self._sync_scroll_layout))
+
+        # 2. Live Status & Real-time Countdown Card (inside Tab 1: Auto-Restart)
+        card_state = ttk.Frame(tab_restart, style="Card.TFrame", padding=12)
+        card_state.pack(fill=tk.X, pady=(6, 6))
 
         ttk.Label(card_state, text="2. Trạng thái Hoạt động Thời gian thực (Ẩn/Minimize cửa sổ vẫn chạy 100%)", style="Section.TLabel").pack(anchor=tk.W)
 
@@ -480,9 +562,9 @@ class TikTokAutoRestartApp:
             font=("Segoe UI", 9),
         ).pack(side=tk.LEFT)
 
-        # 3. Configuration & Circuit Breaker & Telegram Card
-        card_cfg = ttk.Frame(self.content_frame, style="Card.TFrame", padding=12)
-        card_cfg.pack(fill=tk.X, padx=16, pady=6)
+        # 3. Configuration & Circuit Breaker & Telegram Card (inside Tab 1: Auto-Restart)
+        card_cfg = ttk.Frame(tab_restart, style="Card.TFrame", padding=12)
+        card_cfg.pack(fill=tk.X, pady=(0, 6))
 
         ttk.Label(card_cfg, text="3. Cấu hình Thời gian nghỉ (30s), Cầu chì Bảo vệ Kênh & Cảnh báo Telegram (Multi-VM)", style="Section.TLabel").pack(anchor=tk.W)
 
@@ -704,21 +786,7 @@ class TikTokAutoRestartApp:
             font=("Segoe UI", 9),
         ).pack(side=tk.RIGHT)
 
-        # Lower 3-Tab Notebook: Tab 1 (Video Library & Logs) | Tab 2 (Auto-Chat) | Tab 3 (Live Marquee)
-        self.notebook = ttk.Notebook(self.content_frame)
-        self.notebook.pack(fill=tk.BOTH, expand=True, padx=16, pady=(6, 12))
-
-        tab_video_logs = ttk.Frame(self.notebook, style="TFrame")
-        tab_chat = ttk.Frame(self.notebook, style="TFrame")
-        tab_marquee = ttk.Frame(self.notebook, style="TFrame")
-        tab_titles = ttk.Frame(self.notebook, style="TFrame")
-        self.notebook.add(tab_video_logs, text="🎬 Kho Video & Nhật Ký")
-        self.notebook.add(tab_chat, text="💬 Tương Tác Chat Tự Động")
-        self.notebook.add(tab_marquee, text="✨ Chữ Chạy LIVE")
-        self.notebook.add(tab_titles, text="📝 Tiêu Đề LIVE")
-        self.notebook.bind("<<NotebookTabChanged>>", lambda _e: self.root.after_idle(self._sync_scroll_layout))
-
-        # 4. Video Library Rotation Card (inside Tab 1)
+        # 4. Video Library Rotation Card (inside Tab 2: Kho Video & Nhật Ký)
         card_video = ttk.Frame(tab_video_logs, style="Card.TFrame", padding=12)
         card_video.pack(fill=tk.X, pady=(6, 6))
 
@@ -1690,6 +1758,8 @@ class TikTokAutoRestartApp:
         self.lbl_title_count.configure(text=f"Đang có: {len(live_titles)} tiêu đề")
         self._refresh_video_summary_ui()
         self._refresh_title_summary_ui()
+        if hasattr(self, "multi_profile_ctrl"):
+            self.multi_profile_ctrl.refresh_video_badges()
 
     def _on_switch_title_now_click(self):
         self._save_config_from_ui()
@@ -1785,7 +1855,96 @@ class TikTokAutoRestartApp:
             fg="#9ea4b8",
         )
 
+    def _switch_active_profile(self, p_id: int, label: str, ipc_dir: Path, logs_dir: Path):
+        self.active_profile_id = int(p_id)
+        self.active_profile_label = str(label)
+        self.ipc_dir = Path(ipc_dir)
+        self.ipc_dir.mkdir(parents=True, exist_ok=True)
+        self.config_path = self.ipc_dir / "config.json"
+        self.video_state_path = self.ipc_dir / "video_state.json"
+        self.title_state_path = self.ipc_dir / "title_state.json"
+        self.watcher = LogWatcher(
+            ipc_dir=self.ipc_dir,
+            logs_dir=Path(logs_dir),
+            hook_js_path=HOOK_JS_PATH,
+            discover_fn=self._discover_preloads_for_watcher,
+            rescan_interval_sec=30.0,
+            async_alerts=True,
+            profile_label=label,
+        )
+        cfg = default_config()
+        saved = safe_read_json(self.config_path, default=None)
+        if saved:
+            cfg.update(saved)
+        self.config = cfg
+        try:
+            self.lbl_active_profile.configure(text=f"  [Đang cấu hình: {label}]")
+            if hasattr(self, "lbl_right_profile"):
+                self.lbl_right_profile.configure(text=f"⚙ CẤU HÌNH RIÊNG: {label}")
+            self.var_enabled.set(bool(cfg.get("enabled", True)))
+            self.var_cooldown_min.set(str(cfg.get("cooldown_min_sec", 30)))
+            self.var_cooldown_max.set(str(cfg.get("cooldown_max_sec", 40)))
+            self.var_use_jitter.set(bool(cfg.get("use_jitter", False)))
+            self.var_max_hour.set(str(cfg.get("max_restarts_per_hour", 5)))
+            self.var_filter_mode.set(str(cfg.get("filter_mode", "strict_restriction")))
+            self.var_auto_rehook.set(bool(cfg.get("auto_rehook", True)))
+            # Video Library per-profile fields
+            self.var_video_enabled.set(bool(cfg.get("video_rotation_enabled", False)))
+            self.var_video_source_name.set(str(cfg.get("video_source_name", "")))
+            self.var_video_dir.set(str(cfg.get("video_library_dir", "")))
+            self.var_video_periodic_enabled.set(bool(cfg.get("video_periodic_switch_enabled", False)))
+            self.var_video_periodic_min.set(str(cfg.get("video_periodic_interval_min", 40)))
+            # Auto-Chat per-profile fields
+            self.var_chat_enabled.set(bool(cfg.get("auto_chat_enabled", False)))
+            self.var_chat_greeting_enabled.set(bool(cfg.get("auto_chat_greeting_enabled", True)))
+            self.var_chat_human_typing.set(bool(cfg.get("auto_chat_human_typing", True)))
+            self.var_chat_greetings.set(", ".join(cfg.get("auto_chat_greetings") or ["Hi", "Hello"]))
+            self.var_chat_min_min.set(str(max(0.5, round(int(cfg.get("auto_chat_interval_min_sec", 120)) / 60, 1))))
+            self.var_chat_max_min.set(str(max(0.5, round(int(cfg.get("auto_chat_interval_max_sec", 360)) / 60, 1))))
+            self.txt_chat_messages.delete("1.0", tk.END)
+            if cfg.get("auto_chat_messages"):
+                self.txt_chat_messages.insert("1.0", "\n".join(cfg["auto_chat_messages"]))
+            # Title Rotation per-profile fields
+            self.var_title_rotation_enabled.set(bool(cfg.get("title_rotation_enabled", False)))
+            self.txt_live_titles.delete("1.0", tk.END)
+            if cfg.get("live_title_pool"):
+                self.txt_live_titles.insert("1.0", "\n".join(cfg["live_title_pool"]))
+            # Marquee per-profile fields
+            self.var_marquee_enabled.set(bool(cfg.get("marquee_enabled", True)))
+            self.var_marquee_interleave.set(bool(cfg.get("marquee_interleave_positive", True)))
+            self.var_marquee_template.set(str(cfg.get("marquee_template", DEFAULT_MARQUEE_TEMPLATE)))
+            self.var_marquee_idle_text.set(str(cfg.get("marquee_idle_text", DEFAULT_MARQUEE_IDLE_TEXT)))
+            self.var_marquee_font_size.set(str(cfg.get("marquee_font_size", 26)))
+            self.var_marquee_speed_px.set(str(cfg.get("marquee_speed_px", 65)))
+            if hasattr(self, "var_marquee_url") and self.marquee_server:
+                self.var_marquee_url.set(self.marquee_server.marquee_url_for(f"p_{p_id}"))
+        except Exception:
+            pass
+        self._last_event_sig = None
+        self._refresh_video_summary_ui()
+        self._refresh_title_summary_ui()
+
+    def _apply_config_to_all_profiles(self):
+        self._save_config_from_ui()
+        if not hasattr(self, "multi_profile_ctrl"):
+            return
+        base_ipc, _ = self.multi_profile_ctrl._default_ipc_and_logs()
+        atomic_write_json(base_ipc / "config.json", dict(self.config))
+        count = 1
+        for prof in self.multi_profile_ctrl.manager.profiles:
+            atomic_write_json(prof.ipc_dir / "config.json", dict(self.config))
+            count += 1
+        messagebox.showinfo(
+            "Đã đồng bộ cấu hình",
+            f"Đã áp dụng cấu hình hiện tại (Auto-Restart, Video, Tiêu đề, Chat, Telegram) cho tất cả {count} Studio!",
+        )
+
     def _on_close_window(self):
+        try:
+            if hasattr(self, "multi_profile_ctrl"):
+                self.multi_profile_ctrl.shutdown()
+        except Exception:
+            pass
         try:
             self.marquee_server.stop()
         except Exception:

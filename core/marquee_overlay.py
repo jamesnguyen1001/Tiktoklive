@@ -438,9 +438,12 @@ MARQUEE_HTML = """<!DOCTYPE html>
     }
   }
 
+  const _pathMatch = window.location.pathname.match(/^\\/marquee\\/([^/?#]+)/);
+  const _apiPath = _pathMatch ? ('/api/marquee/' + encodeURIComponent(_pathMatch[1])) : '/api/marquee';
+
   async function pollMarqueeData() {
     try {
-      const resp = await fetch('/api/marquee?t=' + Date.now(), { cache: 'no-store' });
+      const resp = await fetch(_apiPath + '?t=' + Date.now(), { cache: 'no-store' });
       if (!resp.ok) return;
       const data = await resp.json();
       if (!data.enabled) {
@@ -518,6 +521,24 @@ class MarqueeOverlayServer:
         self.port: int = self.requested_port
         self._httpd: _ThreadingHTTPServer | None = None
         self._thread: threading.Thread | None = None
+        self._profiles: dict[str, tuple[Path, Callable[[], dict[str, Any]]]] = {
+            "p_0": (self.ipc_dir, self.config_getter)
+        }
+        self._profiles_lock = threading.Lock()
+
+    def register_profile(
+        self,
+        profile_key: str,
+        ipc_dir: Path,
+        config_getter: Callable[[], dict[str, Any]],
+    ) -> None:
+        with self._profiles_lock:
+            self._profiles[str(profile_key)] = (Path(ipc_dir), config_getter)
+
+    def marquee_url_for(self, profile_key: str = "p_0") -> str:
+        if not profile_key or profile_key == "p_0":
+            return self.marquee_url
+        return f"http://127.0.0.1:{self.port}/marquee/{profile_key}"
 
     @property
     def marquee_url(self) -> str:
@@ -527,9 +548,12 @@ class MarqueeOverlayServer:
     def api_url(self) -> str:
         return f"http://127.0.0.1:{self.port}/api/marquee"
 
-    def get_current_payload(self) -> dict[str, Any]:
-        cfg = self.config_getter() or {}
-        comments_file = self.ipc_dir / "live_comments.json"
+    def get_current_payload(self, profile_key: str = "p_0") -> dict[str, Any]:
+        with self._profiles_lock:
+            entry = self._profiles.get(profile_key) or (self.ipc_dir, self.config_getter)
+        ipc_dir, cfg_getter = entry
+        cfg = cfg_getter() or {}
+        comments_file = ipc_dir / "live_comments.json"
         raw_doc = safe_read_json(comments_file, default={})
         raw_comments = raw_doc.get("comments") if isinstance(raw_doc.get("comments"), list) else []
 
@@ -576,7 +600,7 @@ class MarqueeOverlayServer:
 
             def do_GET(self):
                 path_only = self.path.split("?", 1)[0]
-                if path_only in ("/", "/marquee", "/marquee.html"):
+                if path_only in ("/", "/marquee", "/marquee.html") or path_only.startswith("/marquee/"):
                     body = MARQUEE_HTML.encode("utf-8")
                     self.send_response(200)
                     self.send_header("Content-Type", "text/html; charset=utf-8")
@@ -584,8 +608,13 @@ class MarqueeOverlayServer:
                     self.send_header("Content-Length", str(len(body)))
                     self.end_headers()
                     self.wfile.write(body)
-                elif path_only == "/api/marquee":
-                    payload = json.dumps(owner.get_current_payload(), ensure_ascii=False).encode("utf-8")
+                elif path_only == "/api/marquee" or path_only.startswith("/api/marquee/") or path_only.startswith("/api/items/"):
+                    prof_key = "p_0"
+                    if path_only.startswith("/api/marquee/"):
+                        prof_key = path_only[len("/api/marquee/"):].strip("/") or "p_0"
+                    elif path_only.startswith("/api/items/"):
+                        prof_key = path_only[len("/api/items/"):].strip("/") or "p_0"
+                    payload = json.dumps(owner.get_current_payload(prof_key), ensure_ascii=False).encode("utf-8")
                     self.send_response(200)
                     self.send_header("Content-Type", "application/json; charset=utf-8")
                     self.send_header("Cache-Control", "no-store")

@@ -1,0 +1,1055 @@
+"""Dark-themed Tkinter/ttk Multi-Profile Master Panel & Dialogs (2-Column Master-Detail).
+
+Zero third-party dependencies (pure tkinter/ttk + core/* stdlib modules).
+"""
+
+from __future__ import annotations
+
+import ctypes
+import sys
+import threading
+import time
+import tkinter as tk
+import webbrowser
+from pathlib import Path
+from tkinter import filedialog, messagebox, ttk
+from typing import Any, Callable
+
+from core.channel_info import ChannelStatsCache, channel_url, clean_unique_id
+from core.clone_manager import CloneManager, StudioProfile
+from core.manager_core import (
+    append_event_log,
+    atomic_write_json,
+    default_config,
+    is_admin,
+    safe_read_json,
+    set_studio_disable_hotkeys,
+)
+from core.monitor_service import MultiProfileMonitor
+from core.paths import default_studio_data_dir
+from core.proxy_helper import check_proxy_connection, stop_all_proxy_forwarders
+from core.shutdown_timer import ShutdownTimers, format_remaining, parse_when
+from core.window_manager import (
+    hide_floating_overlays,
+    restore_hidden_overlays,
+    set_studio_windows_notifications,
+    tile_studio_windows,
+)
+
+C_BG = "#12141c"
+C_CARD = "#1b1e2b"
+C_INNER = "#232738"
+C_BORDER = "#2d3246"
+C_SEL = "#00f2ea"
+C_RED = "#e53935"
+C_GREEN = "#00c853"
+C_AMBER = "#fb8c00"
+C_BLUE = "#2563eb"
+C_TEXT = "#e8eaf0"
+C_SUB = "#9ea4b8"
+
+
+def _fmt_metric(val: Any) -> str:
+    if val is None or val == "":
+        return "0"
+    try:
+        n = int(val)
+    except (TypeError, ValueError):
+        return str(val)
+    if n >= 1_000_000:
+        return f"{n / 1_000_000:.1f}".rstrip("0").rstrip(".") + "M"
+    if n >= 1_000:
+        return f"{n / 1_000:.1f}".rstrip("0").rstrip(".") + "K"
+    return str(n)
+
+
+class ProfileDialog(tk.Toplevel):
+    """Modal dialog to create or edit a TikTok LIVE Studio profile + proxy + dedicated video folder."""
+
+    def __init__(
+        self,
+        parent: tk.Misc,
+        title: str,
+        initial: StudioProfile | None = None,
+        initial_video_dir: str = "",
+    ) -> None:
+        super().__init__(parent)
+        self.title(title)
+        self.geometry("540x410")
+        self.resizable(False, False)
+        self.configure(bg=C_BG)
+        self.transient(parent)
+        self.grab_set()
+        self.result: dict[str, str] | None = None
+
+        tk.Label(self, text="Tên Profile:", bg=C_BG, fg=C_TEXT, font=("Segoe UI", 10, "bold")).pack(
+            anchor=tk.W, padx=16, pady=(14, 4)
+        )
+        self.name_var = tk.StringVar(value=initial.name if initial else "")
+        tk.Entry(
+            self,
+            textvariable=self.name_var,
+            bg=C_INNER,
+            fg="#ffffff",
+            insertbackground="#ffffff",
+            relief=tk.FLAT,
+            font=("Segoe UI", 10),
+        ).pack(fill=tk.X, padx=16, ipady=5)
+
+        tk.Label(
+            self,
+            text="Proxy riêng (HTTP / SOCKS5 — dạng ip:port hoặc ip:port:user:pass):",
+            bg=C_BG,
+            fg=C_TEXT,
+            font=("Segoe UI", 10, "bold"),
+        ).pack(anchor=tk.W, padx=16, pady=(12, 4))
+
+        prow = tk.Frame(self, bg=C_BG)
+        prow.pack(fill=tk.X, padx=16)
+
+        init_proxy = (initial.proxy if initial else "").strip()
+        init_scheme = "SOCKS5" if init_proxy.lower().startswith("socks") else "HTTP"
+        display_proxy = init_proxy.split("://", 1)[1] if "://" in init_proxy else init_proxy
+
+        self.proxy_type_var = tk.StringVar(value=init_scheme)
+        ttk.Combobox(
+            prow,
+            textvariable=self.proxy_type_var,
+            values=["HTTP", "SOCKS5"],
+            state="readonly",
+            width=9,
+        ).pack(side=tk.LEFT, padx=(0, 6))
+
+        self.proxy_var = tk.StringVar(value=display_proxy)
+        tk.Entry(
+            prow,
+            textvariable=self.proxy_var,
+            bg=C_INNER,
+            fg="#ffffff",
+            insertbackground="#ffffff",
+            relief=tk.FLAT,
+            font=("Segoe UI", 10),
+        ).pack(side=tk.LEFT, fill=tk.X, expand=True, ipady=5, padx=(0, 6))
+
+        self.btn_test = tk.Button(
+            prow,
+            text="Test Proxy",
+            command=self._test_proxy,
+            bg=C_BLUE,
+            fg="#ffffff",
+            relief=tk.FLAT,
+            padx=10,
+            pady=4,
+            cursor="hand2",
+            font=("Segoe UI", 9, "bold"),
+        )
+        self.btn_test.pack(side=tk.RIGHT)
+
+        self.lbl_proxy_status = tk.Label(self, text="", bg=C_BG, fg=C_SUB, font=("Segoe UI", 9), anchor=tk.W)
+        self.lbl_proxy_status.pack(fill=tk.X, padx=16, pady=(3, 4))
+
+        # Dedicated Video Folder picker right inside ProfileDialog
+        tk.Label(
+            self,
+            text="🎬 Thư mục Kho Video riêng cho Profile này (tùy chọn):",
+            bg=C_BG,
+            fg=C_SEL,
+            font=("Segoe UI", 10, "bold"),
+        ).pack(anchor=tk.W, padx=16, pady=(6, 4))
+
+        vrow = tk.Frame(self, bg=C_BG)
+        vrow.pack(fill=tk.X, padx=16)
+        self.video_dir_var = tk.StringVar(value=(initial_video_dir or "").strip())
+        tk.Entry(
+            vrow,
+            textvariable=self.video_dir_var,
+            bg=C_INNER,
+            fg="#ffffff",
+            insertbackground="#ffffff",
+            relief=tk.FLAT,
+            font=("Segoe UI", 9),
+        ).pack(side=tk.LEFT, fill=tk.X, expand=True, ipady=5, padx=(0, 6))
+        tk.Button(
+            vrow,
+            text="Chọn thư mục...",
+            command=self._choose_video_dir,
+            bg=C_BORDER,
+            fg=C_TEXT,
+            relief=tk.FLAT,
+            padx=10,
+            pady=4,
+            cursor="hand2",
+            font=("Segoe UI", 9),
+        ).pack(side=tk.RIGHT)
+
+        tk.Label(self, text="Ghi chú:", bg=C_BG, fg=C_TEXT, font=("Segoe UI", 10, "bold")).pack(
+            anchor=tk.W, padx=16, pady=(10, 4)
+        )
+        self.notes_var = tk.StringVar(value=initial.notes if initial else "")
+        tk.Entry(
+            self,
+            textvariable=self.notes_var,
+            bg=C_INNER,
+            fg="#ffffff",
+            insertbackground="#ffffff",
+            relief=tk.FLAT,
+            font=("Segoe UI", 10),
+        ).pack(fill=tk.X, padx=16, ipady=5)
+
+        btn_row = tk.Frame(self, bg=C_BG)
+        btn_row.pack(fill=tk.X, padx=16, pady=(16, 12))
+        tk.Button(
+            btn_row,
+            text="💾 Lưu Profile",
+            command=self._save,
+            bg=C_GREEN,
+            fg="#ffffff",
+            relief=tk.FLAT,
+            padx=16,
+            pady=6,
+            cursor="hand2",
+            font=("Segoe UI", 10, "bold"),
+        ).pack(side=tk.RIGHT, padx=(8, 0))
+        tk.Button(
+            btn_row,
+            text="Hủy",
+            command=self.destroy,
+            bg=C_BORDER,
+            fg=C_TEXT,
+            relief=tk.FLAT,
+            padx=14,
+            pady=6,
+            cursor="hand2",
+            font=("Segoe UI", 10),
+        ).pack(side=tk.RIGHT)
+
+    def _choose_video_dir(self) -> None:
+        chosen = filedialog.askdirectory(
+            parent=self,
+            title="Chọn thư mục Kho Video cho Profile này",
+            initialdir=self.video_dir_var.get() or None,
+        )
+        if chosen:
+            self.video_dir_var.set(chosen)
+
+    def _build_proxy_string(self) -> str:
+        raw = self.proxy_var.get().strip()
+        if not raw:
+            return ""
+        if "://" in raw:
+            return raw
+        sch = "socks5" if self.proxy_type_var.get() == "SOCKS5" else "http"
+        return f"{sch}://{raw}"
+
+    def _test_proxy(self) -> None:
+        p = self._build_proxy_string()
+        if not p:
+            self.lbl_proxy_status.configure(text="Chưa nhập proxy.", fg=C_AMBER)
+            return
+        self.lbl_proxy_status.configure(text="⏳ Đang kiểm tra proxy...", fg=C_SEL)
+        self.btn_test.configure(state=tk.DISABLED)
+
+        def _worker() -> None:
+            ok, msg, _canon = check_proxy_connection(p)
+            try:
+                self.after(0, lambda: self._apply_probe(ok, msg))
+            except Exception:
+                pass
+
+        threading.Thread(target=_worker, daemon=True).start()
+
+    def _apply_probe(self, ok: bool, msg: str) -> None:
+        self.lbl_proxy_status.configure(text=msg, fg=C_GREEN if ok else C_RED)
+        self.btn_test.configure(state=tk.NORMAL)
+
+    def _save(self) -> None:
+        self.result = {
+            "name": self.name_var.get().strip(),
+            "proxy": self._build_proxy_string(),
+            "video_dir": self.video_dir_var.get().strip(),
+            "notes": self.notes_var.get().strip(),
+        }
+        self.destroy()
+
+
+class TimerDialog(tk.Toplevel):
+    """Modal dialog to set a per-profile shutdown timer."""
+
+    def __init__(self, parent: tk.Misc, profile_name: str) -> None:
+        super().__init__(parent)
+        self.title(f"Hẹn giờ tắt — {profile_name}")
+        self.geometry("420x190")
+        self.resizable(False, False)
+        self.configure(bg=C_BG)
+        self.transient(parent)
+        self.grab_set()
+        self.deadline: float | None = None
+
+        tk.Label(
+            self,
+            text='Nhập thời gian (vd: "90p", "2h", "1h30", hoặc "22:30"):',
+            bg=C_BG,
+            fg=C_TEXT,
+            font=("Segoe UI", 10),
+        ).pack(anchor=tk.W, padx=16, pady=(16, 6))
+
+        self.entry_var = tk.StringVar(value="1h30")
+        ent = tk.Entry(
+            self,
+            textvariable=self.entry_var,
+            bg=C_INNER,
+            fg="#ffffff",
+            insertbackground="#ffffff",
+            relief=tk.FLAT,
+            font=("Segoe UI", 11),
+        )
+        ent.pack(fill=tk.X, padx=16, ipady=6)
+        ent.focus_set()
+
+        self.err_lbl = tk.Label(self, text="", bg=C_BG, fg=C_RED, font=("Segoe UI", 9))
+        self.err_lbl.pack(anchor=tk.W, padx=16, pady=(4, 4))
+
+        row = tk.Frame(self, bg=C_BG)
+        row.pack(fill=tk.X, padx=16, pady=(10, 12))
+        tk.Button(
+            row,
+            text="⏰ Đặt hẹn giờ",
+            command=self._ok,
+            bg=C_BLUE,
+            fg="#ffffff",
+            relief=tk.FLAT,
+            padx=14,
+            pady=5,
+            cursor="hand2",
+            font=("Segoe UI", 10, "bold"),
+        ).pack(side=tk.RIGHT, padx=(8, 0))
+        tk.Button(
+            row,
+            text="Hủy",
+            command=self.destroy,
+            bg=C_BORDER,
+            fg=C_TEXT,
+            relief=tk.FLAT,
+            padx=12,
+            pady=5,
+            cursor="hand2",
+        ).pack(side=tk.RIGHT)
+
+    def _ok(self) -> None:
+        dl = parse_when(self.entry_var.get())
+        if dl is None:
+            self.err_lbl.configure(text='Định dạng chưa hợp lệ. Nhập kiểu "90p", "1h30" hoặc "22:30".')
+            return
+        self.deadline = dl
+        self.destroy()
+
+
+class MultiProfileTabController:
+    """Manages the persistent Left-Column Profile List in the 2-Column Master-Detail Dashboard."""
+
+    def __init__(
+        self,
+        root: tk.Tk,
+        parent_frame: tk.Misc,
+        hook_js_path: Path,
+        launcher_script: Path,
+        marquee_server: Any,
+        on_select_profile: Callable[[int, str, Path, Path], None],
+        on_apply_config_all: Callable[[], None],
+        get_global_config: Callable[[], dict[str, Any]],
+        get_preload_files: Callable[[], list[Path]],
+    ) -> None:
+        self.root = root
+        self.parent = parent_frame
+        self.hook_js_path = Path(hook_js_path)
+        self.launcher_script = Path(launcher_script)
+        self.marquee_server = marquee_server
+        self.on_select_profile = on_select_profile
+        self.on_apply_config_all = on_apply_config_all
+        self.get_global_config = get_global_config
+        self.get_preload_files = get_preload_files
+
+        self.manager = CloneManager()
+        self.timers = ShutdownTimers()
+        self.monitor = MultiProfileMonitor(hook_js_path=self.hook_js_path)
+        self.channel_cache = ChannelStatsCache(ttl_seconds=90.0)
+        self.selected_profile_id: int = 0
+        self._cards: dict[int, dict[str, Any]] = {}
+        self._channel_ids: dict[int, str] = {}
+        self._poll_busy = False
+        self._closing = False
+        self._last_overlay_hide = 0.0
+        self._last_rehook_check = 0.0
+
+        self.var_hide_overlay = tk.BooleanVar(
+            value=bool(self.get_global_config().get("hide_floating_overlay", True))
+        )
+
+        self._ensure_all_profile_configs()
+        self._register_all_marquee_profiles()
+        self._build_ui()
+        self._rebuild_cards()
+        self._schedule_bg_poll()
+
+    def _default_ipc_and_logs(self) -> tuple[Path, Path]:
+        base = default_studio_data_dir()
+        ipc = base / "auto_restart"
+        ipc.mkdir(parents=True, exist_ok=True)
+        return ipc, base / "logs"
+
+    def _profile_ipc_dir(self, p_id: int) -> Path:
+        if p_id == 0:
+            return self._default_ipc_and_logs()[0]
+        prof = self.manager.get_profile(p_id)
+        return prof.ipc_dir if prof else self._default_ipc_and_logs()[0]
+
+    def _profile_video_label(self, p_id: int) -> str:
+        cfg = safe_read_json(self._profile_ipc_dir(p_id) / "config.json", default={})
+        vdir = str(cfg.get("video_library_dir") or "").strip()
+        if not vdir:
+            return "🎬 Chưa chọn kho video"
+        name = Path(vdir).name or vdir
+        enabled = bool(cfg.get("video_rotation_enabled", False))
+        return f"🎬 {name}" + ("" if enabled else " (tắt)")
+
+    def refresh_video_badges(self) -> None:
+        """Refresh the per-card video folder badges after config changes in Right Pane."""
+        for pid, wd in self._cards.items():
+            lbl = wd.get("lbl_video")
+            if lbl:
+                lbl.configure(text=self._profile_video_label(pid))
+
+    def _ensure_all_profile_configs(self) -> None:
+        base_cfg = default_config()
+        g_cfg = self.get_global_config()
+        for prof in self.manager.profiles:
+            cfg_file = prof.ipc_dir / "config.json"
+            if not cfg_file.exists():
+                merged = dict(base_cfg)
+                merged["telegram_bot_token"] = g_cfg.get("telegram_bot_token", "")
+                merged["telegram_chat_id"] = g_cfg.get("telegram_chat_id", "")
+                merged["machine_name"] = g_cfg.get("machine_name", "PC-LIVE")
+                merged["enabled"] = bool(prof.auto_restart_enabled)
+                atomic_write_json(cfg_file, merged)
+
+    def _register_all_marquee_profiles(self) -> None:
+        if not self.marquee_server or not hasattr(self.marquee_server, "register_profile"):
+            return
+        for prof in self.manager.profiles:
+            p_ipc = prof.ipc_dir
+            self.marquee_server.register_profile(
+                f"p_{prof.id}",
+                p_ipc,
+                lambda d=p_ipc: safe_read_json(d / "config.json", default=default_config()),
+            )
+
+    def _build_ui(self) -> None:
+        # Left pane header
+        hdr = tk.Frame(self.parent, bg=C_CARD, padx=10, pady=8)
+        hdr.pack(fill=tk.X, padx=(10, 6), pady=(6, 4))
+
+        tk.Label(
+            hdr,
+            text="📋 DANH SÁCH PROFILE",
+            bg=C_CARD,
+            fg=C_SEL,
+            font=("Segoe UI", 10, "bold"),
+        ).pack(side=tk.LEFT)
+
+        tk.Button(
+            hdr,
+            text="＋ Thêm Profile",
+            command=self._add_profile,
+            bg=C_BLUE,
+            fg="#ffffff",
+            relief=tk.FLAT,
+            padx=10,
+            pady=3,
+            cursor="hand2",
+            font=("Segoe UI", 9, "bold"),
+        ).pack(side=tk.RIGHT)
+
+        # Compact batch toolbar
+        bar = tk.Frame(self.parent, bg=C_CARD, padx=8, pady=5)
+        bar.pack(fill=tk.X, padx=(10, 6), pady=(0, 4))
+
+        def _b(txt: str, cmd: Callable[[], Any], bg: str, fg: str = "#ffffff") -> tk.Button:
+            b = tk.Button(
+                bar,
+                text=txt,
+                command=cmd,
+                bg=bg,
+                fg=fg,
+                relief=tk.FLAT,
+                padx=7,
+                pady=3,
+                cursor="hand2",
+                font=("Segoe UI", 8, "bold"),
+            )
+            b.pack(side=tk.LEFT, padx=(0, 4))
+            return b
+
+        _b("▶ Mở hết", self._launch_all_staggered, C_GREEN)
+        _b("⏹ Đóng hết", self._stop_all, C_RED)
+        _b("⊞ Xếp lưới", self._tile_windows, C_BORDER, C_SEL)
+        _b("⌨ Tắt Hotkey", self._disable_hotkeys_all, C_BORDER, C_TEXT)
+        if not is_admin():
+            tk.Button(
+                bar,
+                text="🛡 Admin",
+                command=self._relaunch_as_admin,
+                bg=C_AMBER,
+                fg="#ffffff",
+                relief=tk.FLAT,
+                padx=7,
+                pady=3,
+                cursor="hand2",
+                font=("Segoe UI", 8, "bold"),
+            ).pack(side=tk.RIGHT)
+
+        opt = tk.Frame(self.parent, bg=C_BG, padx=10, pady=2)
+        opt.pack(fill=tk.X)
+        tk.Checkbutton(
+            opt,
+            text="Ẩn bảng nổi LIVE & tắt Toast Windows",
+            variable=self.var_hide_overlay,
+            command=self._on_toggle_hide_overlay,
+            bg=C_BG,
+            fg=C_SUB,
+            selectcolor=C_INNER,
+            activebackground=C_BG,
+            font=("Segoe UI", 8),
+        ).pack(side=tk.LEFT)
+
+        self.lbl_status = tk.Label(
+            self.parent,
+            text="Bấm vào 1 Profile để chỉnh Kho Video / Chat / Tiêu đề riêng.",
+            bg=C_BG,
+            fg=C_SUB,
+            font=("Segoe UI", 8),
+            anchor=tk.W,
+            wraplength=390,
+            justify=tk.LEFT,
+        )
+        self.lbl_status.pack(fill=tk.X, padx=12, pady=(0, 4))
+
+        # Scrollable cards list
+        list_outer = tk.Frame(self.parent, bg=C_BG)
+        list_outer.pack(fill=tk.BOTH, expand=True, padx=(10, 6), pady=(0, 8))
+        list_outer.grid_rowconfigure(0, weight=1)
+        list_outer.grid_columnconfigure(0, weight=1)
+
+        self._list_canvas = tk.Canvas(list_outer, bg=C_BG, highlightthickness=0, bd=0)
+        vbar = ttk.Scrollbar(list_outer, orient=tk.VERTICAL, command=self._list_canvas.yview)
+        self._list_canvas.configure(yscrollcommand=vbar.set)
+        self._list_canvas.grid(row=0, column=0, sticky="nsew")
+        vbar.grid(row=0, column=1, sticky="ns")
+
+        self.cards_container = tk.Frame(self._list_canvas, bg=C_BG)
+        self._cards_win_id = self._list_canvas.create_window((0, 0), window=self.cards_container, anchor="nw")
+
+        def _sync_left_scroll(_e=None) -> None:
+            try:
+                w = max(self._list_canvas.winfo_width(), 200)
+                self._list_canvas.itemconfigure(self._cards_win_id, width=w)
+                self._list_canvas.configure(scrollregion=self._list_canvas.bbox("all"))
+            except Exception:
+                pass
+
+        self.cards_container.bind("<Configure>", _sync_left_scroll)
+        self._list_canvas.bind("<Configure>", _sync_left_scroll)
+
+    def _set_status(self, msg: str) -> None:
+        try:
+            self.lbl_status.configure(text=msg)
+        except Exception:
+            pass
+
+    def _rebuild_cards(self) -> None:
+        for w in self.cards_container.winfo_children():
+            w.destroy()
+        self._cards.clear()
+
+        self._create_card(
+            p_id=0,
+            title="🏠 Studio Gốc (Mặc định)",
+            meta="Mặc định • Không Proxy",
+            is_default=True,
+        )
+        for prof in self.manager.profiles:
+            self._create_card(
+                p_id=prof.id,
+                title=f"#{prof.id}  {prof.name}",
+                meta=f"Port {prof.port} • Proxy: {prof.proxy_short}",
+                is_default=False,
+            )
+
+    def _create_card(self, p_id: int, title: str, meta: str, is_default: bool) -> None:
+        is_sel = p_id == self.selected_profile_id
+        card = tk.Frame(
+            self.cards_container,
+            bg=C_CARD,
+            highlightthickness=2 if is_sel else 1,
+            highlightbackground=C_SEL if is_sel else C_BORDER,
+            padx=9,
+            pady=7,
+            cursor="hand2",
+        )
+        card.pack(fill=tk.X, pady=4)
+
+        top = tk.Frame(card, bg=C_CARD)
+        top.pack(fill=tk.X)
+        lbl_title = tk.Label(top, text=title, bg=C_CARD, fg="#ffffff", font=("Segoe UI", 10, "bold"), cursor="hand2")
+        lbl_title.pack(side=tk.LEFT)
+        lbl_alert = tk.Label(top, text="", bg=C_RED, fg="#ffffff", font=("Segoe UI", 8, "bold"), padx=5, pady=1)
+        lbl_run = tk.Label(top, text="○ Đã tắt", bg=C_CARD, fg=C_SUB, font=("Segoe UI", 8, "bold"))
+        lbl_run.pack(side=tk.RIGHT)
+
+        row_info = tk.Frame(card, bg=C_CARD)
+        row_info.pack(fill=tk.X, pady=(2, 1))
+        lbl_chan = tk.Label(row_info, text="📺 -- • ⏱ --:--:--", bg=C_CARD, fg=C_SEL, font=("Segoe UI", 8))
+        lbl_chan.pack(side=tk.LEFT)
+        lbl_ar = tk.Label(row_info, text="IDLE", bg=C_CARD, fg=C_SUB, font=("Segoe UI", 8))
+        lbl_ar.pack(side=tk.RIGHT)
+
+        row_meta = tk.Frame(card, bg=C_CARD)
+        row_meta.pack(fill=tk.X, pady=(1, 4))
+        lbl_video = tk.Label(
+            row_meta,
+            text=self._profile_video_label(p_id),
+            bg=C_CARD,
+            fg="#a5b4fc",
+            font=("Segoe UI", 8, "bold"),
+        )
+        lbl_video.pack(side=tk.LEFT)
+        lbl_meta = tk.Label(row_meta, text=meta, bg=C_CARD, fg=C_SUB, font=("Segoe UI", 8))
+        lbl_meta.pack(side=tk.RIGHT)
+
+        lbl_timer = tk.Label(card, text="", bg=C_CARD, fg=C_AMBER, font=("Segoe UI", 8, "bold"))
+
+        btns = tk.Frame(card, bg=C_CARD)
+        btns.pack(fill=tk.X, pady=(3, 0))
+
+        def _b(txt: str, cmd: Callable[[], Any], bg: str, fg: str = "#ffffff") -> tk.Button:
+            b = tk.Button(
+                btns,
+                text=txt,
+                command=cmd,
+                bg=bg,
+                fg=fg,
+                relief=tk.FLAT,
+                padx=6,
+                pady=2,
+                cursor="hand2",
+                font=("Segoe UI", 8, "bold"),
+            )
+            b.pack(side=tk.LEFT, padx=(0, 4))
+            return b
+
+        if is_default:
+            _b("▶ Mở", self._open_original, C_GREEN)
+            _b("⏹ Tắt", self._stop_original, C_RED)
+        else:
+            _b("▶ Mở", lambda pid=p_id: self._launch_profile(pid), C_GREEN)
+            _b("⏹ Tắt", lambda pid=p_id: self._stop_profile(pid), C_RED)
+
+        _b("🔄", lambda pid=p_id: self._send_cmd(pid, "TEST_RESTART"), C_AMBER)
+        _b("🌐", lambda pid=p_id: self._open_channel(pid), C_BLUE)
+
+        if not is_default:
+            _b("⏰", lambda pid=p_id: self._set_timer(pid), C_BORDER, C_TEXT)
+            _b("✏ Sửa", lambda pid=p_id: self._edit_profile(pid), C_BORDER, C_TEXT)
+            _b("🧹", lambda pid=p_id: self._wipe_profile(pid), C_BORDER, C_TEXT)
+            _b("🗑", lambda pid=p_id: self._delete_profile(pid), C_RED)
+
+        # Clicking anywhere on the card selects this profile immediately!
+        for clickable in (card, top, lbl_title, row_info, lbl_chan, row_meta, lbl_video, lbl_meta):
+            clickable.bind("<Button-1>", lambda _e, pid=p_id: self._select_profile(pid))
+
+        self._cards[p_id] = {
+            "card": card,
+            "lbl_run": lbl_run,
+            "lbl_ar": lbl_ar,
+            "lbl_chan": lbl_chan,
+            "lbl_video": lbl_video,
+            "lbl_alert": lbl_alert,
+            "lbl_timer": lbl_timer,
+            "btns": btns,
+        }
+
+    def _select_profile(self, p_id: int) -> None:
+        self.selected_profile_id = p_id
+        for pid, wd in self._cards.items():
+            wd["card"].configure(
+                highlightthickness=2 if pid == p_id else 1,
+                highlightbackground=C_SEL if pid == p_id else C_BORDER,
+            )
+        if p_id == 0:
+            ipc, logs = self._default_ipc_and_logs()
+            label = "🏠 Studio Gốc (Mặc định)"
+        else:
+            prof = self.manager.get_profile(p_id)
+            if not prof:
+                return
+            ipc, logs = prof.ipc_dir, prof.logs_dir
+            label = f"#{prof.id} {prof.name}"
+        self.on_select_profile(p_id, label, ipc, logs)
+        self._set_status(f"Đang chỉnh cấu hình riêng cho: {label}")
+
+    def _apply_video_dir_to_profile(self, p_id: int, video_dir: str) -> None:
+        ipc = self._profile_ipc_dir(p_id)
+        cfg_path = ipc / "config.json"
+        cfg = default_config()
+        saved = safe_read_json(cfg_path, default=None)
+        if saved:
+            cfg.update(saved)
+        cfg["video_library_dir"] = video_dir
+        if video_dir:
+            cfg["video_rotation_enabled"] = True
+        atomic_write_json(cfg_path, cfg)
+
+    def _add_profile(self) -> None:
+        dlg = ProfileDialog(self.root, "Thêm Profile TikTok LIVE Studio mới")
+        self.root.wait_window(dlg)
+        if not dlg.result:
+            return
+        prof = self.manager.add_profile(
+            name=dlg.result["name"],
+            proxy=dlg.result["proxy"],
+            notes=dlg.result["notes"],
+        )
+        self._ensure_all_profile_configs()
+        if dlg.result.get("video_dir"):
+            self._apply_video_dir_to_profile(prof.id, dlg.result["video_dir"])
+        self._register_all_marquee_profiles()
+        self._rebuild_cards()
+        self._select_profile(prof.id)
+        self._set_status(f"Đã tạo Profile '{prof.name}' (port {prof.port}).")
+
+    def _edit_profile(self, p_id: int) -> None:
+        prof = self.manager.get_profile(p_id)
+        if not prof:
+            return
+        cur_cfg = safe_read_json(prof.ipc_dir / "config.json", default={})
+        dlg = ProfileDialog(
+            self.root,
+            f"Sửa Profile #{prof.id}",
+            initial=prof,
+            initial_video_dir=str(cur_cfg.get("video_library_dir") or ""),
+        )
+        self.root.wait_window(dlg)
+        if not dlg.result:
+            return
+        self.manager.update_profile(
+            p_id,
+            name=dlg.result["name"],
+            proxy=dlg.result["proxy"],
+            notes=dlg.result["notes"],
+        )
+        self._apply_video_dir_to_profile(p_id, dlg.result.get("video_dir", ""))
+        self._rebuild_cards()
+        if self.selected_profile_id == p_id:
+            self._select_profile(p_id)
+        self._set_status(f"Đã cập nhật Profile #{p_id}.")
+
+    def _launch_profile(self, p_id: int) -> None:
+        self._set_status(f"⏳ Đang mở Profile #{p_id}...")
+
+        def _w() -> None:
+            ok, msg = self.manager.launch_profile(p_id)
+            if not self._closing:
+                self.root.after(0, lambda: self._after_launch(ok, msg))
+
+        threading.Thread(target=_w, daemon=True).start()
+
+    def _after_launch(self, ok: bool, msg: str) -> None:
+        self._set_status(msg)
+        if not ok:
+            messagebox.showwarning("Không thể mở Profile", msg)
+
+    def _launch_all_staggered(self) -> None:
+        ids = [p.id for p in self.manager.profiles]
+        if not ids:
+            return
+        self._set_status(f"⏳ Đang mở giãn cách {len(ids)} Profile (cách nhau 3.5s)...")
+
+        def _w() -> None:
+            self.manager.launch_profiles_staggered(
+                ids,
+                delay_sec=3.5,
+                on_progress=lambda pid, _ok, m: (
+                    None if self._closing else self.root.after(0, lambda msg=m: self._set_status(msg))
+                ),
+            )
+
+        threading.Thread(target=_w, daemon=True).start()
+
+    def _stop_profile(self, p_id: int) -> None:
+        self.timers.cancel(p_id)
+        self._set_status(f"⏳ Đang đóng Profile #{p_id}...")
+
+        def _w() -> None:
+            _, msg = self.manager.stop_profile(p_id)
+            if not self._closing:
+                self.root.after(0, lambda: self._set_status(msg))
+
+        threading.Thread(target=_w, daemon=True).start()
+
+    def _stop_all(self) -> None:
+        for pid in list(self.timers.active_ids()):
+            self.timers.cancel(pid)
+        self._set_status("⏳ Đang đóng toàn bộ TikTok LIVE Studio...")
+
+        def _w() -> None:
+            cnt = self.manager.stop_all()
+            if not self._closing:
+                self.root.after(0, lambda: self._set_status(f"Đã đóng toàn bộ TikTok LIVE Studio ({cnt} tiến trình)."))
+
+        threading.Thread(target=_w, daemon=True).start()
+
+    def _open_original(self) -> None:
+        threading.Thread(
+            target=lambda: self.root.after(0, lambda: self._set_status(self.manager.launch_original_studio()[1])),
+            daemon=True,
+        ).start()
+
+    def _stop_original(self) -> None:
+        threading.Thread(
+            target=lambda: self.root.after(0, lambda: self._set_status(self.manager.stop_original_studio()[1])),
+            daemon=True,
+        ).start()
+
+    def _tile_windows(self) -> None:
+        _, msg = tile_studio_windows()
+        self._set_status(msg)
+
+    def _disable_hotkeys_all(self) -> None:
+        self._set_status("⏳ Đang tắt Hotkey cho tất cả Studio...")
+
+        def _w() -> None:
+            saved_cnt = 0
+            if set_studio_disable_hotkeys(default_studio_data_dir(), True):
+                saved_cnt += 1
+            ipc0, logs0 = self._default_ipc_and_logs()
+            self.monitor.get_watcher("p_0", "Studio Gốc", ipc0, logs0).issue_command("DISABLE_HOTKEYS")
+            for prof in self.manager.profiles:
+                if set_studio_disable_hotkeys(prof.user_data_dir, True):
+                    saved_cnt += 1
+                self.monitor.get_watcher(f"p_{prof.id}", prof.name, prof.ipc_dir, prof.logs_dir).issue_command(
+                    "DISABLE_HOTKEYS"
+                )
+            if not self._closing:
+                self.root.after(
+                    0,
+                    lambda: self._set_status(f"⌨ Đã gửi lệnh Tắt Hotkey cho tất cả Studio (lưu {saved_cnt} cấu hình)."),
+                )
+
+        threading.Thread(target=_w, daemon=True).start()
+
+    def _on_toggle_hide_overlay(self) -> None:
+        hide = bool(self.var_hide_overlay.get())
+        set_studio_windows_notifications(not hide)
+        if hide:
+            n = hide_floating_overlays()
+            self._set_status(f"Đã ẩn {n} bảng nổi LIVE & tắt thông báo Toast.")
+        else:
+            n = restore_hidden_overlays()
+            self._set_status(f"Đã hiện lại {n} bảng nổi LIVE & bật thông báo.")
+
+    def _relaunch_as_admin(self) -> None:
+        params = f'"{self.launcher_script}"'
+        rc = ctypes.windll.shell32.ShellExecuteW(None, "runas", sys.executable, params, str(self.launcher_script.parent), 1)
+        if int(rc) > 32:
+            self.root.destroy()
+        else:
+            self._set_status("Đã hủy yêu cầu chạy quyền Admin.")
+
+    def _send_cmd(self, p_id: int, cmd: str) -> None:
+        if p_id == 0:
+            ipc, logs = self._default_ipc_and_logs()
+            label = "Studio Gốc"
+        else:
+            prof = self.manager.get_profile(p_id)
+            if not prof:
+                return
+            ipc, logs = prof.ipc_dir, prof.logs_dir
+            label = prof.name
+        self.monitor.get_watcher(f"p_{p_id}", label, ipc, logs).issue_command(cmd)
+        append_event_log(ipc, "MANUAL_CMD", f"Đã gửi lệnh {cmd} tới '{label}'.", {})
+        self._set_status(f"Đã gửi lệnh {cmd} tới '{label}'.")
+
+    def _open_channel(self, p_id: int) -> None:
+        uid = clean_unique_id(self._channel_ids.get(p_id, ""))
+        if not uid:
+            self._set_status("Chưa nhận diện được @ID TikTok — hãy mở Studio và đăng nhập.")
+            return
+        webbrowser.open(channel_url(uid))
+
+    def _set_timer(self, p_id: int) -> None:
+        prof = self.manager.get_profile(p_id)
+        if not prof:
+            return
+        if self.timers.get(p_id) is not None:
+            if messagebox.askyesno("Hủy hẹn giờ?", f"Profile '{prof.name}' đang có hẹn giờ tắt. Hủy hẹn giờ này?"):
+                self.timers.cancel(p_id)
+                self._set_status(f"Đã hủy hẹn giờ tắt của '{prof.name}'.")
+            return
+        dlg = TimerDialog(self.root, prof.name)
+        self.root.wait_window(dlg)
+        if dlg.deadline is not None:
+            self.timers.set(p_id, dlg.deadline)
+            self._set_status(f"Đã đặt hẹn giờ tắt '{prof.name}' sau {format_remaining(dlg.deadline - time.time())}.")
+
+    def _wipe_profile(self, p_id: int) -> None:
+        prof = self.manager.get_profile(p_id)
+        if not prof:
+            return
+        if not messagebox.askyesno(
+            "Xóa dữ liệu Profile?",
+            f"Xóa toàn bộ phiên đăng nhập & cache của '{prof.name}'?\n(Lần mở sau sẽ cần đăng nhập lại TikTok)",
+        ):
+            return
+        self._set_status(f"⏳ Đang xóa dữ liệu '{prof.name}'...")
+
+        def _w() -> None:
+            _, msg = self.manager.wipe_profile_data(p_id)
+            self._ensure_all_profile_configs()
+            if not self._closing:
+                self.root.after(0, lambda: self._set_status(msg))
+
+        threading.Thread(target=_w, daemon=True).start()
+
+    def _delete_profile(self, p_id: int) -> None:
+        if len(self.manager.profiles) <= 1:
+            messagebox.showinfo("Thông báo", "Cần giữ lại ít nhất 1 Profile.")
+            return
+        prof = self.manager.get_profile(p_id)
+        if not prof:
+            return
+        if not messagebox.askyesno("Xóa Profile?", f"Xóa vĩnh viễn Profile '{prof.name}' và toàn bộ dữ liệu của nó?"):
+            return
+        self.timers.cancel(p_id)
+
+        def _w() -> None:
+            _, msg = self.manager.delete_profile(p_id, remove_data=True)
+            if not self._closing:
+                self.root.after(
+                    0,
+                    lambda: (
+                        self._rebuild_cards(),
+                        self._select_profile(0),
+                        self._set_status(msg),
+                    ),
+                )
+
+        threading.Thread(target=_w, daemon=True).start()
+
+    def _schedule_bg_poll(self) -> None:
+        if self._closing:
+            return
+        if not self._poll_busy:
+            self._poll_busy = True
+            hide_overlay = bool(self.var_hide_overlay.get())
+            g_cfg = dict(self.get_global_config() or {})
+            preloads = list(self.get_preload_files() or [])
+            threading.Thread(
+                target=self._bg_poll_worker,
+                args=(hide_overlay, g_cfg, preloads),
+                daemon=True,
+            ).start()
+        self.root.after(2200, self._schedule_bg_poll)
+
+    def _bg_poll_worker(
+        self,
+        hide_overlay: bool,
+        g_cfg: dict[str, Any],
+        preloads: list[Path],
+    ) -> None:
+        try:
+            now = time.time()
+            if hide_overlay and (now - self._last_overlay_hide >= 5.0):
+                self._last_overlay_hide = now
+                hide_floating_overlays()
+
+            if g_cfg.get("auto_rehook", True) and (now - self._last_rehook_check >= 30.0):
+                self._last_rehook_check = now
+                self.monitor.check_auto_rehook(True, preloads)
+
+            for due_id in self.timers.pop_due(now):
+                self.manager.stop_profile(due_id)
+
+            orig_running, running_ids = self.manager.get_running_status_snapshot()
+            states: dict[int, dict[str, Any]] = {}
+
+            ipc0, logs0 = self._default_ipc_and_logs()
+            cfg0 = safe_read_json(ipc0 / "config.json", default=dict(g_cfg))
+            states[0] = self.monitor.get_watcher("p_0", "Studio Gốc", ipc0, logs0).poll_once(cfg0)
+
+            for prof in list(self.manager.profiles):
+                cfg_p = safe_read_json(prof.ipc_dir / "config.json", default=default_config())
+                if not cfg_p.get("telegram_bot_token") and g_cfg.get("telegram_bot_token"):
+                    cfg_p["telegram_bot_token"] = g_cfg.get("telegram_bot_token", "")
+                    cfg_p["telegram_chat_id"] = g_cfg.get("telegram_chat_id", "")
+                    cfg_p["machine_name"] = g_cfg.get("machine_name", "PC-LIVE")
+                states[prof.id] = self.monitor.get_watcher(
+                    f"p_{prof.id}", prof.name, prof.ipc_dir, prof.logs_dir
+                ).poll_once(cfg_p)
+
+            if not self._closing:
+                try:
+                    self.root.after(0, lambda: self._apply_poll_ui(now, orig_running, running_ids, states))
+                except (tk.TclError, RuntimeError):
+                    pass
+        finally:
+            self._poll_busy = False
+
+    def _apply_poll_ui(
+        self,
+        now: float,
+        orig_running: bool,
+        running_ids: set[int],
+        states: dict[int, dict[str, Any]],
+    ) -> None:
+        if self._closing:
+            return
+        for pid, wd in self._cards.items():
+            is_run = orig_running if pid == 0 else (pid in running_ids)
+            wd["lbl_run"].configure(
+                text="● Đang chạy" if is_run else "○ Đã tắt",
+                fg=C_GREEN if is_run else C_SUB,
+            )
+            st = states.get(pid) or {}
+            ar_status = str(st.get("status") or "IDLE")
+            rcnt = int(st.get("restart_count_total") or 0)
+            wd["lbl_ar"].configure(
+                text=f"{ar_status} • Lần {rcnt}",
+                fg=C_GREEN if ar_status == "LIVE" else (C_RED if "PAUSED" in ar_status else C_SUB),
+            )
+            ch = st.get("channel_info") if isinstance(st.get("channel_info"), dict) else {}
+            uid = clean_unique_id(ch.get("unique_id", ""))
+            if uid:
+                self._channel_ids[pid] = uid
+                cstats = self.channel_cache.ensure_fresh_async(uid) or {}
+                fc = _fmt_metric(cstats.get("follower_count"))
+                hc = _fmt_metric(cstats.get("heart_count"))
+                dur = (st.get("live_stats") or {}).get("duration", "--:--:--")
+                wd["lbl_chan"].configure(text=f"📺 @{uid} • 👤 {fc} • 👍 {hc} • ⏱ {dur}")
+
+            ralert = st.get("restriction_alert") if isinstance(st.get("restriction_alert"), dict) else None
+            if ralert and ralert.get("active"):
+                sev = ralert.get("severity", "ALERT")
+                wd["lbl_alert"].configure(text=f"⚠ {sev}")
+                wd["lbl_alert"].pack(side=tk.LEFT, padx=(6, 0))
+            else:
+                wd["lbl_alert"].pack_forget()
+
+            rem = self.timers.remaining(pid, now)
+            if rem is not None:
+                wd["lbl_timer"].configure(text=f"⏰ Hẹn giờ tắt còn: {format_remaining(rem)}")
+                wd["lbl_timer"].pack(anchor=tk.W, before=wd["btns"])
+            else:
+                wd["lbl_timer"].pack_forget()
+
+    def shutdown(self) -> None:
+        self._closing = True
+        stop_all_proxy_forwarders()

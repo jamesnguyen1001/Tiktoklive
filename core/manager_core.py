@@ -29,6 +29,7 @@ def default_config() -> dict[str, Any]:
         "max_restarts_per_hour": 5,
         "min_live_duration_sec": 60,
         "auto_rehook": True,
+        "hide_floating_overlay": True,
         "disable_allow_gifts_before_live": True,
         "enable_auto_post_before_live": True,
         "telegram_bot_token": "",
@@ -507,3 +508,71 @@ def restart_tiktok_studio(exe_path: Path | None, dry_run: bool = False) -> dict[
         return {"success": False, "needs_admin": True, "error": str(e)}
     except Exception as e:
         return {"success": False, "needs_admin": False, "error": str(e)}
+
+
+def clear_event_log(ipc_dir: Path) -> bool:
+    """Clear events.jsonl for the given profile IPC directory."""
+    try:
+        ev = Path(ipc_dir) / "events.jsonl"
+        ev.parent.mkdir(parents=True, exist_ok=True)
+        ev.write_text("", encoding="utf-8")
+        return True
+    except OSError:
+        return False
+
+
+def get_hook_version(js_path: Path) -> str:
+    """Extract HOOK_VERSION string from a hook JS file (e.g. '3.0.0'), or 'legacy' if absent."""
+    p = Path(js_path)
+    if not p.exists():
+        return ""
+    try:
+        txt = p.read_text(encoding="utf-8", errors="ignore")
+    except OSError:
+        return ""
+    m = re.search(r'HOOK_VERSION\s*=\s*["\']([^"\']+)["\']', txt)
+    return m.group(1) if m else "legacy"
+
+
+def is_hook_up_to_date(preload_path: Path, hook_js_path: Path) -> bool:
+    """Check whether preload has the hook marker AND its sibling auto_restart_hook.js matches hook_js_path."""
+    pr = Path(preload_path)
+    src = Path(hook_js_path)
+    if not check_hook_status(pr) or not src.exists():
+        return False
+    installed = pr.parent / "auto_restart_hook.js"
+    if not installed.exists():
+        return False
+    try:
+        return installed.read_text(encoding="utf-8", errors="ignore") == src.read_text(
+            encoding="utf-8", errors="ignore"
+        )
+    except OSError:
+        return False
+
+
+def set_studio_disable_hotkeys(user_data_dir: Path, disabled: bool = True) -> bool:
+    """Persist StreamSetting.state.disableHotkeys in TTStore/services.json for a Studio profile."""
+    svc_path = Path(user_data_dir) / "TTStore" / "services.json"
+    if not svc_path.exists():
+        return False
+    try:
+        data = json.loads(svc_path.read_text(encoding="utf-8"))
+        if not isinstance(data, dict):
+            data = {}
+    except (OSError, json.JSONDecodeError):
+        return False
+    ss = data.setdefault("StreamSetting", {})
+    if not isinstance(ss, dict):
+        ss = {}
+        data["StreamSetting"] = ss
+    st = ss.setdefault("state", {})
+    if not isinstance(st, dict):
+        st = {}
+        ss["state"] = st
+    st["disableHotkeys"] = bool(disabled)
+    try:
+        atomic_write_json(svc_path, data)
+        return True
+    except OSError:
+        return False

@@ -1,4 +1,5 @@
 import json
+import re
 import threading
 import time
 import urllib.parse
@@ -14,10 +15,19 @@ from core.manager_core import (
     safe_read_json,
 )
 
+_CAPTCHA_LOG_RE = re.compile(
+    r"(captcha_required|captcha_verify|secsdk[-_]?captcha|bdturing|verify_event|verify_center|"
+    r"captcha.{0,40}(show|trigger|popup|challenge|punish|required|open)|"
+    r"(show|trigger|popup|challenge|punish|required|open).{0,40}captcha)",
+    re.IGNORECASE,
+)
+
 
 def parse_renderer_log_line(line: str) -> dict[str, Any] | None:
     if not line:
         return None
+    if _CAPTCHA_LOG_RE.search(line):
+        return {"event": "CAPTCHA_DETECTED", "raw": line.strip(), "counts": {}}
     if "[im],{" in line:
         idx = line.find("[im],{")
         json_part = line[idx + 5 :].strip()
@@ -78,9 +88,11 @@ class LogWatcher:
         discover_fn: Callable[[], list[Path]] | None = None,
         rescan_interval_sec: float = 30.0,
         async_alerts: bool = True,
+        profile_label: str = "",
     ):
         self.ipc_dir = Path(ipc_dir)
         self.logs_dir = Path(logs_dir)
+        self.profile_label = str(profile_label or "")
         self.hook_js_path = Path(hook_js_path) if hook_js_path else None
         self.discover_fn = discover_fn
         self.rescan_interval_sec = float(rescan_interval_sec)
@@ -90,9 +102,25 @@ class LogWatcher:
         self._pending_log_perception_ts: float = 0.0
         self._last_consumed_ignored_ts: int = 0
         self._last_alerted_state: str = ""
+        self._last_alerted_captcha_win_ts: int = 0
+        self._last_alerted_restriction_ts: int = 0
+        self._last_alerted_log_captcha_ts: float = 0.0
         self._last_rescan_ts: float = 0.0
         self._cached_preloads: list[Path] = []
         self._admin_needed_preloads: set[str] = set()
+
+    def _sender_label(self, config: dict[str, Any], state: dict[str, Any] | None = None) -> str:
+        machine = str(config.get("machine_name") or "PC-LIVE").strip() or "PC-LIVE"
+        parts = [machine]
+        if self.profile_label:
+            parts.append(self.profile_label)
+        if isinstance(state, dict):
+            ch = state.get("channel_info")
+            if isinstance(ch, dict):
+                uid = str(ch.get("unique_id") or "").strip().lstrip("@")
+                if uid:
+                    parts.append(f"@{uid}")
+        return " | ".join(parts)
 
     def _dispatch_telegram_alert(
         self, token: str, chat_id: str, machine: str, title: str, message: str
@@ -168,17 +196,57 @@ class LogWatcher:
         # 2. Read current state.json
         state = safe_read_json(self.ipc_dir / "state.json", default={})
         status = state.get("status", "IDLE")
+        sender_lbl = self._sender_label(config, state)
+        token = str(config.get("telegram_bot_token") or "").strip()
+        chat_id = str(config.get("telegram_chat_id") or "").strip()
+
+        # 2b. Dedicated CAPTCHA popup window alert (captcha_window_alert.json)
+        cap_win_path = self.ipc_dir / "captcha_window_alert.json"
+        if cap_win_path.exists():
+            cap_doc = safe_read_json(cap_win_path, default={})
+            det_ts = int(cap_doc.get("detected_at") or 0)
+            if cap_doc.get("active") and det_ts > self._last_alerted_captcha_win_ts:
+                self._last_alerted_captcha_win_ts = det_ts
+                reason = str(cap_doc.get("reason") or "Phát hiện cửa sổ Captcha riêng")
+                self.issue_command("PAUSE_CAPTCHA", {"reason": reason})
+                append_event_log(
+                    self.ipc_dir,
+                    "CAPTCHA_WINDOW_DETECTED",
+                    f"Phát hiện cửa sổ Captcha riêng ({reason}).",
+                    {},
+                )
+                if token and chat_id:
+                    self._dispatch_telegram_alert(
+                        token,
+                        chat_id,
+                        sender_lbl,
+                        "PHÁT HIỆN CAPTCHA — CẦN XÁC MINH THỦ CÔNG",
+                        f"Loại: CỬA SỔ CAPTCHA RIÊNG\nLý do: {reason}\n⚠ Đã tạm dừng Auto-Restart và giữ nguyên cửa sổ Studio.",
+                    )
+
+        # 2c. Restriction alert inside state.json (CAPTCHA / FATAL)
+        ralert = state.get("restriction_alert")
+        if isinstance(ralert, dict) and ralert.get("active"):
+            sev = str(ralert.get("severity") or "")
+            det_ts = int(ralert.get("detected_at") or 0)
+            if sev in ("CAPTCHA", "FATAL") and det_ts > self._last_alerted_restriction_ts:
+                self._last_alerted_restriction_ts = det_ts
+                reason = str(ralert.get("reason") or "Phát hiện sự cố nghiêm trọng")
+                if token and chat_id:
+                    title = (
+                        "PHÁT HIỆN CAPTCHA — CẦN XÁC MINH THỦ CÔNG"
+                        if sev == "CAPTCHA"
+                        else "KHÓA QUYỀN LIVE / DỪNG KHẨN CẤP"
+                    )
+                    self._dispatch_telegram_alert(token, chat_id, sender_lbl, title, f"Loại: {sev}\nLý do: {reason}")
 
         # 3. Check if state transitioned to PAUSED_BREAKER or PAUSED_FATAL -> send Telegram alert once (non-blocking)
         if status in ("PAUSED_BREAKER", "PAUSED_FATAL") and status != self._last_alerted_state:
             self._last_alerted_state = status
             reason = state.get("last_violation_reason", "Không rõ nguyên nhân")
-            token = config.get("telegram_bot_token", "")
-            chat_id = config.get("telegram_chat_id", "")
-            machine = config.get("machine_name", "PC-LIVE")
             if token and chat_id:
                 title = "DỪNG KHẨN CẤP (Captcha / Khóa LIVE)" if status == "PAUSED_FATAL" else "CẦU CHÌ NGẮT MẠCH (Tạm dừng bảo vệ)"
-                self._dispatch_telegram_alert(token, chat_id, machine, title, f"Trạng thái: `{status}`\nLý do: {reason}")
+                self._dispatch_telegram_alert(token, chat_id, sender_lbl, title, f"Trạng thái: `{status}`\nLý do: {reason}")
         elif status not in ("PAUSED_BREAKER", "PAUSED_FATAL"):
             self._last_alerted_state = ""
 
@@ -263,3 +331,37 @@ class LogWatcher:
                     )
 
         return state
+
+
+class MultiProfileMonitor:
+    """Coordinates LogWatcher instances across Studio Gốc + all cloned profiles + auto-rehook."""
+
+    def __init__(self, hook_js_path: Path | None = None) -> None:
+        self.hook_js_path = Path(hook_js_path) if hook_js_path else None
+        self._watchers: dict[str, LogWatcher] = {}
+
+    def get_watcher(self, key: str, label: str, ipc_dir: Path, logs_dir: Path) -> LogWatcher:
+        w = self._watchers.get(key)
+        if w is None or Path(w.ipc_dir) != Path(ipc_dir):
+            w = LogWatcher(
+                ipc_dir=Path(ipc_dir),
+                logs_dir=Path(logs_dir),
+                hook_js_path=None,  # Rehook handled centrally via check_auto_rehook
+                profile_label=label,
+            )
+            self._watchers[key] = w
+        else:
+            w.profile_label = label
+        return w
+
+    def check_auto_rehook(self, enabled: bool, preload_files: list[Path]) -> list[str]:
+        if not enabled or not self.hook_js_path or not self.hook_js_path.exists():
+            return []
+        rehooked: list[str] = []
+        for pr in preload_files:
+            p = Path(pr)
+            if p.exists() and not check_hook_status(p):
+                res = install_hook_to_preload(p, self.hook_js_path)
+                if res.get("success"):
+                    rehooked.append(str(p))
+        return rehooked
