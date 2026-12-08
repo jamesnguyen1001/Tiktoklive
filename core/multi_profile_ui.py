@@ -15,7 +15,13 @@ from pathlib import Path
 from tkinter import filedialog, messagebox, ttk
 from typing import Any, Callable
 
-from core.channel_info import ChannelStatsCache, channel_url, clean_unique_id
+from core.channel_info import (
+    ChannelStatsCache,
+    FollowerGoalTracker,
+    channel_url,
+    clean_unique_id,
+    sanitize_follower_target,
+)
 from core.clone_manager import CloneManager, StudioProfile
 from core.manager_core import (
     append_event_log,
@@ -25,7 +31,7 @@ from core.manager_core import (
     safe_read_json,
     set_studio_disable_hotkeys,
 )
-from core.monitor_service import MultiProfileMonitor
+from core.monitor_service import MultiProfileMonitor, send_telegram_alert
 from core.paths import default_studio_data_dir
 from core.proxy_helper import check_proxy_connection, stop_all_proxy_forwarders
 from core.shutdown_timer import ShutdownTimers, format_remaining, parse_when
@@ -373,9 +379,11 @@ class MultiProfileTabController:
         self.timers = ShutdownTimers()
         self.monitor = MultiProfileMonitor(hook_js_path=self.hook_js_path)
         self.channel_cache = ChannelStatsCache(ttl_seconds=90.0)
+        self.follower_goals = FollowerGoalTracker()
         self.selected_profile_id: int = 0
         self._cards: dict[int, dict[str, Any]] = {}
         self._channel_ids: dict[int, str] = {}
+        self._follower_counts: dict[int, int] = {}
         self._poll_busy = False
         self._closing = False
         self._last_overlay_hide = 0.0
@@ -630,15 +638,15 @@ class MultiProfileTabController:
         btns = tk.Frame(card, bg=C_CARD)
         btns.pack(fill=tk.X, pady=(3, 0))
 
-        def _b(txt: str, cmd: Callable[[], Any], bg: str, fg: str = "#ffffff") -> tk.Button:
+        def _b(parent_row: tk.Frame, txt: str, cmd: Callable[[], Any], bg: str, fg: str = "#ffffff") -> tk.Button:
             b = tk.Button(
-                btns,
+                parent_row,
                 text=txt,
                 command=cmd,
                 bg=bg,
                 fg=fg,
                 relief=tk.FLAT,
-                padx=6,
+                padx=7,
                 pady=2,
                 cursor="hand2",
                 font=("Segoe UI", 8, "bold"),
@@ -647,24 +655,28 @@ class MultiProfileTabController:
             return b
 
         if is_default:
-            _b("▶ Mở", self._open_original, C_GREEN)
-            _b("⏹ Tắt", self._stop_original, C_RED)
+            _b(btns, "▶ Mở", self._open_original, C_GREEN)
+            _b(btns, "⏹ Tắt", self._stop_original, C_RED)
         else:
-            _b("▶ Mở", lambda pid=p_id: self._launch_profile(pid), C_GREEN)
-            _b("⏹ Tắt", lambda pid=p_id: self._stop_profile(pid), C_RED)
+            _b(btns, "▶ Mở", lambda pid=p_id: self._launch_profile(pid), C_GREEN)
+            _b(btns, "⏹ Tắt", lambda pid=p_id: self._stop_profile(pid), C_RED)
 
-        _b("🔄", lambda pid=p_id: self._send_cmd(pid, "TEST_RESTART"), C_AMBER)
-        _b("🌐", lambda pid=p_id: self._open_channel(pid), C_BLUE)
+        _b(btns, "🔄 Test", lambda pid=p_id: self._send_cmd(pid, "TEST_RESTART"), C_AMBER)
+        _b(btns, "🌐 Kênh", lambda pid=p_id: self._open_channel(pid), C_BORDER, C_SEL)
 
         if not is_default:
-            _b("⏰", lambda pid=p_id: self._set_timer(pid), C_BORDER, C_TEXT)
-            _b("✏ Sửa", lambda pid=p_id: self._edit_profile(pid), C_BORDER, C_TEXT)
-            _b("🧹", lambda pid=p_id: self._wipe_profile(pid), C_BORDER, C_TEXT)
-            _b("🗑", lambda pid=p_id: self._delete_profile(pid), C_RED)
+            btns_row2 = tk.Frame(card, bg=C_CARD)
+            btns_row2.pack(fill=tk.X, pady=(4, 0))
+            _b(btns_row2, "🌐 Sửa Proxy / Tên", lambda pid=p_id: self._edit_profile(pid), C_BLUE, "#ffffff")
+            _b(btns_row2, "⏰ Hẹn giờ", lambda pid=p_id: self._set_timer(pid), C_BORDER, C_TEXT)
+            _b(btns_row2, "🧹", lambda pid=p_id: self._wipe_profile(pid), C_BORDER, C_TEXT)
+            _b(btns_row2, "🗑", lambda pid=p_id: self._delete_profile(pid), C_RED)
 
         # Clicking anywhere on the card selects this profile immediately!
         for clickable in (card, top, lbl_title, row_info, lbl_chan, row_meta, lbl_video, lbl_meta):
             clickable.bind("<Button-1>", lambda _e, pid=p_id: self._select_profile(pid))
+            if not is_default:
+                clickable.bind("<Double-Button-1>", lambda _e, pid=p_id: self._edit_profile(pid))
 
         self._cards[p_id] = {
             "card": card,
@@ -849,6 +861,16 @@ class MultiProfileTabController:
     def _on_toggle_hide_overlay(self) -> None:
         hide = bool(self.var_hide_overlay.get())
         set_studio_windows_notifications(not hide)
+        # Persist hide_floating_overlay to Studio Gốc + all cloned profiles so the preload hook honors it
+        ipc_dirs = [self._default_ipc_and_logs()[0]] + [p.ipc_dir for p in self.manager.profiles]
+        for ipc in ipc_dirs:
+            cfg_p = ipc / "config.json"
+            cfg = default_config()
+            saved = safe_read_json(cfg_p, default=None)
+            if saved:
+                cfg.update(saved)
+            cfg["hide_floating_overlay"] = hide
+            atomic_write_json(cfg_p, cfg)
         if hide:
             n = hide_floating_overlays()
             self._set_status(f"Đã ẩn {n} bảng nổi LIVE & tắt thông báo Toast.")
@@ -959,6 +981,81 @@ class MultiProfileTabController:
             ).start()
         self.root.after(2200, self._schedule_bg_poll)
 
+    def get_follower_count(self, p_id: int) -> int | None:
+        return self._follower_counts.get(int(p_id))
+
+    def _check_follower_goal_for_profile(
+        self,
+        p_id: int,
+        label: str,
+        ipc_dir: Path,
+        logs_dir: Path,
+        cfg: dict[str, Any],
+        state: dict[str, Any],
+    ) -> None:
+        ch = state.get("channel_info") if isinstance(state.get("channel_info"), dict) else {}
+        uid = clean_unique_id(ch.get("unique_id", "")) or self._channel_ids.get(p_id, "")
+        fc: int | None = None
+        if uid:
+            self._channel_ids[p_id] = uid
+            ttl_ov = 45.0 if cfg.get("follower_goal_enabled") else None
+            cstats = self.channel_cache.ensure_fresh_async(uid, ttl_override=ttl_ov) or {}
+            if cstats.get("follower_count") is not None:
+                try:
+                    fc = int(cstats["follower_count"])
+                except (TypeError, ValueError):
+                    fc = None
+        if fc is None and ch.get("follower_count") is not None:
+            try:
+                fc = int(ch["follower_count"])
+            except (TypeError, ValueError):
+                fc = None
+        if fc is not None:
+            self._follower_counts[p_id] = fc
+
+        status = str(state.get("status") or "IDLE")
+        hit = self.follower_goals.check(f"p_{p_id}", cfg, fc, status, uid)
+        if not hit:
+            return
+
+        cur_f = hit["current_followers"]
+        tgt_f = hit["target_followers"]
+        uid_lbl = f"@{hit['unique_id']}" if hit["unique_id"] else label
+        reason = f"Đạt {cur_f:,}/{tgt_f:,} follow ({uid_lbl})"
+
+        self.monitor.get_watcher(f"p_{p_id}", label, ipc_dir, logs_dir).issue_command(
+            "STOP_FOLLOWER_GOAL",
+            {
+                "current_followers": cur_f,
+                "target_followers": tgt_f,
+                "unique_id": hit["unique_id"],
+                "reason": reason,
+            },
+        )
+        append_event_log(
+            ipc_dir,
+            "FOLLOWER_GOAL_REACHED",
+            f"🎯 Đã đạt mục tiêu Follow ({cur_f:,}/{tgt_f:,}) cho {uid_lbl} -> Gửi lệnh tắt LIVE & dừng tự phát lại!",
+            hit,
+        )
+
+        token = str(cfg.get("telegram_bot_token") or "").strip()
+        chat_id = str(cfg.get("telegram_chat_id") or "").strip()
+        if token and chat_id:
+            machine = str(cfg.get("machine_name") or "PC-LIVE")
+            sender_lbl = f"{machine} [{label}]"
+            threading.Thread(
+                target=send_telegram_alert,
+                args=(
+                    token,
+                    chat_id,
+                    sender_lbl,
+                    "ĐÃ ĐẠT MỤC TIÊU FOLLOW — ĐÃ DỪNG LIVE",
+                    f"Kênh: {uid_lbl}\nFollow hiện tại: {cur_f:,} / Mục tiêu: {tgt_f:,}\n✅ Đã tắt phiên LIVE và dừng Auto-Restart (giữ nguyên cửa sổ Studio).",
+                ),
+                daemon=True,
+            ).start()
+
     def _bg_poll_worker(
         self,
         hide_overlay: bool,
@@ -980,10 +1077,13 @@ class MultiProfileTabController:
 
             orig_running, running_ids = self.manager.get_running_status_snapshot()
             states: dict[int, dict[str, Any]] = {}
+            cfgs: dict[int, dict[str, Any]] = {}
 
             ipc0, logs0 = self._default_ipc_and_logs()
             cfg0 = safe_read_json(ipc0 / "config.json", default=dict(g_cfg))
+            cfgs[0] = cfg0
             states[0] = self.monitor.get_watcher("p_0", "Studio Gốc", ipc0, logs0).poll_once(cfg0)
+            self._check_follower_goal_for_profile(0, "Studio Gốc", ipc0, logs0, cfg0, states[0])
 
             for prof in list(self.manager.profiles):
                 cfg_p = safe_read_json(prof.ipc_dir / "config.json", default=default_config())
@@ -991,13 +1091,17 @@ class MultiProfileTabController:
                     cfg_p["telegram_bot_token"] = g_cfg.get("telegram_bot_token", "")
                     cfg_p["telegram_chat_id"] = g_cfg.get("telegram_chat_id", "")
                     cfg_p["machine_name"] = g_cfg.get("machine_name", "PC-LIVE")
+                cfgs[prof.id] = cfg_p
                 states[prof.id] = self.monitor.get_watcher(
                     f"p_{prof.id}", prof.name, prof.ipc_dir, prof.logs_dir
                 ).poll_once(cfg_p)
+                self._check_follower_goal_for_profile(
+                    prof.id, prof.name, prof.ipc_dir, prof.logs_dir, cfg_p, states[prof.id]
+                )
 
             if not self._closing:
                 try:
-                    self.root.after(0, lambda: self._apply_poll_ui(now, orig_running, running_ids, states))
+                    self.root.after(0, lambda: self._apply_poll_ui(now, orig_running, running_ids, states, cfgs))
                 except (tk.TclError, RuntimeError):
                     pass
         finally:
@@ -1009,9 +1113,11 @@ class MultiProfileTabController:
         orig_running: bool,
         running_ids: set[int],
         states: dict[int, dict[str, Any]],
+        cfgs: dict[int, dict[str, Any]] | None = None,
     ) -> None:
         if self._closing:
             return
+        cfgs = cfgs or {}
         for pid, wd in self._cards.items():
             is_run = orig_running if pid == 0 else (pid in running_ids)
             wd["lbl_run"].configure(
@@ -1019,26 +1125,38 @@ class MultiProfileTabController:
                 fg=C_GREEN if is_run else C_SUB,
             )
             st = states.get(pid) or {}
+            cfg = cfgs.get(pid) or {}
             ar_status = str(st.get("status") or "IDLE")
             rcnt = int(st.get("restart_count_total") or 0)
-            wd["lbl_ar"].configure(
-                text=f"{ar_status} • Lần {rcnt}",
-                fg=C_GREEN if ar_status == "LIVE" else (C_RED if "PAUSED" in ar_status else C_SUB),
-            )
+            if ar_status == "PAUSED_GOAL":
+                wd["lbl_ar"].configure(text="🎯 ĐẠT MỤC TIÊU", fg=C_GREEN)
+            else:
+                wd["lbl_ar"].configure(
+                    text=f"{ar_status} • Lần {rcnt}",
+                    fg=C_GREEN if ar_status == "LIVE" else (C_RED if "PAUSED" in ar_status else C_SUB),
+                )
             ch = st.get("channel_info") if isinstance(st.get("channel_info"), dict) else {}
             uid = clean_unique_id(ch.get("unique_id", ""))
             if uid:
                 self._channel_ids[pid] = uid
-                cstats = self.channel_cache.ensure_fresh_async(uid) or {}
-                fc = _fmt_metric(cstats.get("follower_count"))
+                cstats = self.channel_cache.get_cached(uid) or {}
+                fc_raw = cstats.get("follower_count") if cstats.get("follower_count") is not None else ch.get("follower_count")
+                fc = _fmt_metric(fc_raw)
                 hc = _fmt_metric(cstats.get("heart_count"))
                 dur = (st.get("live_stats") or {}).get("duration", "--:--:--")
-                wd["lbl_chan"].configure(text=f"📺 @{uid} • 👤 {fc} • 👍 {hc} • ⏱ {dur}")
+                goal_txt = ""
+                if cfg.get("follower_goal_enabled"):
+                    tgt = sanitize_follower_target(cfg.get("follower_goal_target"), default=1000)
+                    goal_txt = f" • 🎯 {_fmt_metric(tgt)}"
+                wd["lbl_chan"].configure(text=f"📺 @{uid} • 👤 {fc}{goal_txt} • 👍 {hc} • ⏱ {dur}")
 
             ralert = st.get("restriction_alert") if isinstance(st.get("restriction_alert"), dict) else None
-            if ralert and ralert.get("active"):
+            if ar_status == "PAUSED_GOAL":
+                wd["lbl_alert"].configure(text="🎯 ĐỦ FOLLOW", bg=C_GREEN)
+                wd["lbl_alert"].pack(side=tk.LEFT, padx=(6, 0))
+            elif ralert and ralert.get("active"):
                 sev = ralert.get("severity", "ALERT")
-                wd["lbl_alert"].configure(text=f"⚠ {sev}")
+                wd["lbl_alert"].configure(text=f"⚠ {sev}", bg=C_RED)
                 wd["lbl_alert"].pack(side=tk.LEFT, padx=(6, 0))
             else:
                 wd["lbl_alert"].pack_forget()

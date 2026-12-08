@@ -52,6 +52,8 @@ def default_config() -> dict[str, Any]:
         "scheduled_restart_enabled": False,
         "scheduled_restart_min_min": 30,
         "scheduled_restart_max_min": 40,
+        "follower_goal_enabled": False,
+        "follower_goal_target": 1000,
         "marquee_enabled": True,
         "marquee_port": 18765,
         "marquee_filter_mode": "block_toxic",  # "block_toxic" | "strict_positive"

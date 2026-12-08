@@ -1044,6 +1044,185 @@ class TestHookLogic(unittest.TestCase):
         ):
             self.assertIn(marker, src)
 
+    def test_main_world_isolated_vm_boot_and_commands_e2e(self):
+        """Execute serialized createCoreModule + mainWorldScript in an isolated VM context (no preload closure)."""
+        hook_js = Path(__file__).resolve().parent.parent / "hook" / "auto_restart_hook.js"
+        script = r"""
+        const assert = require('assert');
+        const fs = require('fs');
+        const vm = require('vm');
+        const src = fs.readFileSync(process.argv[1], 'utf8');
+
+        // 1. Verify createCoreModule.toString() runs in an isolated VM with NO outer closure (catches ReferenceError: HOOK_VERSION!)
+        const coreMatch = src.match(/function createCoreModule\(\)[\s\S]*?\n\}\n/);
+        assert(coreMatch, 'Could not extract createCoreModule');
+        const isolatedCoreFn = vm.runInNewContext('(' + coreMatch[0] + ')');
+        const isolatedCore = isolatedCoreFn();
+        assert.strictEqual(isolatedCore.HOOK_VERSION, '3.0.0');
+
+        // 2. Build the exact mainWorldScript string the same way preload does, and execute it in a fresh isolated VM
+        const sIdx = src.indexOf('const mainWorldScript = `');
+        assert(sIdx !== -1, 'Could not locate mainWorldScript');
+        const bodyStart = sIdx + 'const mainWorldScript = `'.length;
+        const bodyEnd = src.lastIndexOf('`;');
+        assert(bodyEnd > bodyStart, 'Could not locate end of mainWorldScript');
+        let mainWorldBody = src.slice(bodyStart, bodyEnd);
+        mainWorldBody = mainWorldBody
+          .replace('${createCoreModule.toString()}', coreMatch[0])
+          .replace('${HOOK_VERSION}', isolatedCore.HOOK_VERSION)
+          .replace(/\\`/g, '`')
+          .replace(/\\\$\{/g, '${')
+          .replace(/\\\\/g, '\\');
+
+        const posted = [];
+        const messageListeners = [];
+        let replacedArgs = null;
+        let titleArgs = null;
+        let hotkeysFlag = null;
+
+        const mockService = {
+          source: {
+            sceneSource: {
+              getSnapshot: () => ({
+                scene_1: {
+                  data: {
+                    vid_1: { id: 'vid_1', name: 'Video', type: 'media', payload: { file: 'C:\\old.mp4', seek: 0 } }
+                  }
+                }
+              })
+            },
+            currentScene: { getSnapshot: () => 'scene_1' },
+            updateSource: async () => ({ result: true }),
+            replaceSource: async (id, spec, opts) => {
+              replacedArgs = { id, spec, opts };
+              return { result: true };
+            },
+            addSource: async () => ({ result: true })
+          },
+          room: {
+            updateLiveSetting: async (obj) => { titleArgs = obj; return { result: true }; },
+            isBanned: { getSnapshot: () => false }
+          },
+          streamSetting: {
+            setDisableHotkeys: (flag) => { hotkeysFlag = flag; }
+          },
+          user: {
+            anchorInfo: {
+              getSnapshot: () => ({ id_str: '999', display_id: 'demo_channel', nickname: 'Demo Host' })
+            }
+          }
+        };
+
+        // Expose service ONLY via webpack probe (not window.service) to verify resolveStudioService() works everywhere
+        const webpackChunks = [];
+        webpackChunks.push = function(chunk) {
+          if (chunk && typeof chunk[2] === 'function') {
+            chunk[2]({ c: { 1: { exports: { default: mockService } } } });
+          }
+          return Array.prototype.push.call(this, chunk);
+        };
+
+        const intervals = [];
+        const timeouts = [];
+        const ctx = vm.createContext({
+          console,
+          Date,
+          Math,
+          JSON,
+          String,
+          Number,
+          Boolean,
+          Array,
+          Object,
+          Set,
+          Map,
+          WeakSet,
+          RegExp,
+          Promise,
+          Error,
+          Function,
+          encodeURIComponent,
+          setInterval: (fn, ms) => { intervals.push({ fn, ms }); return intervals.length; },
+          clearInterval: () => {},
+          setTimeout: (fn, ms) => { timeouts.push({ fn, ms }); return timeouts.length; },
+          clearTimeout: () => {},
+          location: { href: 'file:///C:/Program%20Files/TikTok%20LIVE%20Studio/1.41.2/resources/app/html/main/index.html' },
+          document: {
+            body: { appendChild: () => {} },
+            getElementById: () => null,
+            createElement: () => ({ style: {}, addEventListener: () => {} }),
+            querySelector: () => null,
+            querySelectorAll: () => []
+          },
+          MutationObserver: class { observe() {} disconnect() {} },
+          webpackChunk_ttfe_tiktok_live_studio: webpackChunks,
+          window: null,
+          globalThis: null
+        });
+        ctx.window = ctx;
+        ctx.globalThis = ctx;
+        ctx.postMessage = (msg) => { posted.push(msg); };
+        ctx.addEventListener = (ev, fn) => { if (ev === 'message') messageListeners.push(fn); };
+
+        // Execute Main World script!
+        vm.runInContext(mainWorldBody, ctx);
+        assert.strictEqual(ctx.__TT_AUTO_RESTART_INSTALLED__, true, 'Main World failed to install');
+
+        // Run commands through message listener
+        for (const fn of messageListeners) {
+          fn({
+            data: {
+              __source: 'TT_AUTO_RESTART_PRELOAD',
+              type: 'EXEC_COMMAND',
+              payload: { cmd: 'SWITCH_VIDEO', video_path: 'D:\\live\\new.mp4', video_name: 'new.mp4', played_count: 1, total_count: 5 }
+            }
+          });
+          fn({
+            data: {
+              __source: 'TT_AUTO_RESTART_PRELOAD',
+              type: 'EXEC_COMMAND',
+              payload: { cmd: 'SWITCH_TITLE', title: 'Fresh Title', played_count: 1, total_count: 3 }
+            }
+          });
+          fn({
+            data: {
+              __source: 'TT_AUTO_RESTART_PRELOAD',
+              type: 'EXEC_COMMAND',
+              payload: { cmd: 'DISABLE_HOTKEYS' }
+            }
+          });
+        }
+
+        // Trigger the 1500ms heartbeat interval to verify channel_info from svc.user.anchorInfo
+        const hb = intervals.find((x) => x.ms === 1500);
+        assert(hb, 'Heartbeat interval not registered');
+        hb.fn();
+
+        Promise.resolve().then(() => new Promise((r) => setTimeout(r, 30))).then(() => {
+          assert(replacedArgs && replacedArgs.id === 'vid_1', 'Expected replaceSource to be called on vid_1');
+          assert.strictEqual(replacedArgs.spec.payload.file, 'D:\\live\\new.mp4');
+          assert(titleArgs && titleArgs.title === 'Fresh Title', 'Expected updateLiveSetting to be called');
+          assert.strictEqual(hotkeysFlag, true, 'Expected setDisableHotkeys(true) via resolveStudioService()');
+          const stateMsg = posted.find((m) => m && m.type === 'WRITE_STATE' && m.payload && m.payload.channel_info);
+          assert(stateMsg, 'Expected WRITE_STATE with channel_info');
+          assert.strictEqual(stateMsg.payload.channel_info.unique_id, 'demo_channel');
+          assert.strictEqual(stateMsg.payload.channel_info.nickname, 'Demo Host');
+          console.log('MAIN_WORLD_ISOLATED_E2E_OK');
+        }).catch((err) => {
+          console.error(err);
+          process.exit(1);
+        });
+        """
+        res = subprocess.run(
+            ["node", "-e", script, str(hook_js)],
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            check=False,
+        )
+        self.assertEqual(res.returncode, 0, msg=res.stdout + "\n" + res.stderr)
+        self.assertIn("MAIN_WORLD_ISOLATED_E2E_OK", res.stdout)
+
 
 if __name__ == "__main__":
     unittest.main()

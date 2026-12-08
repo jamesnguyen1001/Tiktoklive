@@ -12,6 +12,7 @@ from core.manager_core import (
     atomic_write_json,
     check_hook_status,
     install_hook_to_preload,
+    is_hook_up_to_date,
     safe_read_json,
 )
 
@@ -175,7 +176,7 @@ class LogWatcher:
                 pr_key = str(pr)
                 if pr_key in self._admin_needed_preloads:
                     continue
-                if pr.exists() and not check_hook_status(pr):
+                if pr.exists() and not is_hook_up_to_date(pr, self.hook_js_path):
                     res = install_hook_to_preload(pr, self.hook_js_path, self.ipc_dir)
                     if res.get("success"):
                         append_event_log(
@@ -360,7 +361,7 @@ class MultiProfileMonitor:
         rehooked: list[str] = []
         for pr in preload_files:
             p = Path(pr)
-            if p.exists() and not check_hook_status(p):
+            if p.exists() and not is_hook_up_to_date(p, self.hook_js_path):
                 res = install_hook_to_preload(p, self.hook_js_path)
                 if res.get("success"):
                     rehooked.append(str(p))

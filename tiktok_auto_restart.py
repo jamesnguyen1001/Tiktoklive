@@ -10,6 +10,7 @@ import webbrowser
 from pathlib import Path
 from tkinter import filedialog, messagebox, scrolledtext, ttk
 
+from core.channel_info import sanitize_follower_target
 from core.chat_config import (
     parse_comment_lines,
     parse_greeting_list,
@@ -25,6 +26,7 @@ from core.manager_core import (
     get_appdata_dir,
     get_ipc_dir,
     install_hook_to_preload,
+    is_hook_up_to_date,
     is_tiktok_studio_running,
     read_recent_events,
     restart_tiktok_studio,
@@ -63,6 +65,7 @@ STATUS_LABELS_VI = {
     "STARTING": ("🔵 ĐANG TỰ ĐỘNG PHÁT LIVE LẠI...", "#00f2ea"),
     "PAUSED_BREAKER": ("🔴 CẦU CHÌ NGẮT MẠCH (Tạm dừng bảo vệ kênh)", "#ff3b5c"),
     "PAUSED_FATAL": ("🚨 DỪNG KHẨN CẤP (Captcha / Khóa LIVE)", "#ff3b5c"),
+    "PAUSED_GOAL": ("🎯 ĐÃ ĐẠT MỤC TIÊU FOLLOW (Đã dừng LIVE — Không tự bật lại)", "#00e676"),
 }
 
 
@@ -140,9 +143,14 @@ class TikTokAutoRestartApp:
         self._last_video_summary_ts = 0.0
         self._tg_token_visible = False
 
+        self._default_ipc_dir = self.ipc_dir
         self.marquee_server = MarqueeOverlayServer(
             ipc_dir=self.ipc_dir,
-            config_getter=lambda: self.config,
+            config_getter=lambda: (
+                self.config
+                if self.active_profile_id == 0
+                else safe_read_json(self._default_ipc_dir / "config.json", default=default_config())
+            ),
             port=int(self.config.get("marquee_port", DEFAULT_MARQUEE_PORT) or DEFAULT_MARQUEE_PORT),
         )
         try:
@@ -281,6 +289,19 @@ class TikTokAutoRestartApp:
             cursor="hand2",
             font=("Segoe UI", 8, "bold"),
         ).pack(side=tk.RIGHT)
+        self.btn_edit_profile_proxy = tk.Button(
+            right_banner,
+            text="🌐 Sửa Proxy / Profile",
+            command=self._on_edit_active_profile_click,
+            bg="#2563eb",
+            fg="#ffffff",
+            relief=tk.FLAT,
+            padx=10,
+            pady=3,
+            cursor="hand2",
+            font=("Segoe UI", 8, "bold"),
+        )
+        # Shown only when a cloned Profile (#1, #2...) is selected
 
         # Scrollable right-pane body container (vertical + auto horizontal)
         body_outer = ttk.Frame(right_pane, style="TFrame")
@@ -552,7 +573,7 @@ class TikTokAutoRestartApp:
         tk.Button(
             action_row,
             text="🔓 Mở khóa Cầu chì (Reset Breaker)",
-            command=lambda: self.watcher.issue_command("RESET_BREAKER"),
+            command=self._on_reset_breaker_click,
             bg="#2d3246",
             fg="#00f2ea",
             relief=tk.FLAT,
@@ -723,6 +744,48 @@ class TikTokAutoRestartApp:
             anchor="w",
         )
         self.lbl_scheduled_restart.pack(side=tk.LEFT, fill=tk.X, expand=True)
+
+        row2d = ttk.Frame(card_cfg, style="Card.TFrame")
+        row2d.pack(fill=tk.X, pady=(0, 4))
+        self.var_follower_goal_enabled = tk.BooleanVar(
+            value=bool(self.config.get("follower_goal_enabled", False))
+        )
+        tk.Checkbutton(
+            row2d,
+            text="🎯 Tự dừng LIVE (không bật lại) khi đạt đủ:",
+            variable=self.var_follower_goal_enabled,
+            bg="#1b1e2b",
+            fg="#00e676",
+            selectcolor="#262a3b",
+            activebackground="#1b1e2b",
+            activeforeground="#00e676",
+            font=("Segoe UI", 9, "bold"),
+            command=self._save_config_from_ui,
+        ).pack(side=tk.LEFT, padx=(0, 4))
+
+        self.var_follower_goal_target = tk.StringVar(
+            value=str(sanitize_follower_target(self.config.get("follower_goal_target", 1000), default=1000))
+        )
+        tk.Entry(
+            row2d,
+            textvariable=self.var_follower_goal_target,
+            width=7,
+            bg="#262a3b",
+            fg="#00e676",
+            insertbackground="#fff",
+            relief=tk.FLAT,
+            font=("Segoe UI", 9, "bold"),
+        ).pack(side=tk.LEFT, padx=2, ipady=2)
+        ttk.Label(row2d, text="follow").pack(side=tk.LEFT, padx=(2, 10))
+        self.lbl_follower_goal_status = tk.Label(
+            row2d,
+            text="",
+            bg="#1b1e2b",
+            fg="#9ea4b8",
+            font=("Segoe UI", 9, "bold"),
+            anchor="w",
+        )
+        self.lbl_follower_goal_status.pack(side=tk.LEFT, fill=tk.X, expand=True)
 
         row3 = ttk.Frame(card_cfg, style="Card.TFrame")
         row3.pack(fill=tk.X, pady=(4, 2))
@@ -1217,7 +1280,7 @@ class TikTokAutoRestartApp:
         tk.Button(
             mq_row2,
             text="🌐 Xem thử",
-            command=lambda: webbrowser.open(self.marquee_server.marquee_url),
+            command=lambda: webbrowser.open(self.marquee_server.marquee_url_for(f"p_{self.active_profile_id}")),
             bg="#2d3246",
             fg="#00f2ea",
             relief=tk.FLAT,
@@ -1454,14 +1517,15 @@ class TikTokAutoRestartApp:
             return
 
         hooked = [p for p in preloads if check_hook_status(p)]
-        if len(hooked) == len(preloads):
+        up_to_date = [p for p in preloads if is_hook_up_to_date(p, HOOK_JS_PATH)]
+        if len(up_to_date) == len(preloads):
             self.hook_status_label.configure(
-                text=f"✅ ĐÃ KÍCH HOẠT HOOK (Phiên bản {ver} | {len(hooked)}/{len(preloads)} bản)",
+                text=f"✅ ĐÃ KÍCH HOẠT HOOK (Phiên bản {ver} | {len(up_to_date)}/{len(preloads)} bản)",
                 fg="#00e676",
             )
         elif hooked:
             self.hook_status_label.configure(
-                text=f"⚠️ Đã kích hoạt {len(hooked)}/{len(preloads)} phiên bản (Bấm Kích hoạt để cập nhật đủ)",
+                text=f"⚠️ Hook bản cũ ({len(up_to_date)}/{len(preloads)} bản mới nhất) -> Hãy bấm 'Kích hoạt / Cập nhật Hook'",
                 fg="#ffb800",
             )
         else:
@@ -1469,6 +1533,17 @@ class TikTokAutoRestartApp:
                 text=f"⚠️ CHƯA KÍCH HOẠT HOOK (Phiên bản {ver}) -> Hãy bấm 'Kích hoạt / Cập nhật Hook'",
                 fg="#ffb800",
             )
+
+    def _is_active_profile_running(self) -> bool:
+        try:
+            if hasattr(self, "multi_profile_ctrl"):
+                orig_run, running_ids = self.multi_profile_ctrl.manager.get_running_status_snapshot()
+                if self.active_profile_id == 0:
+                    return bool(orig_run)
+                return self.active_profile_id in running_ids
+        except Exception:
+            pass
+        return is_tiktok_studio_running()
 
     def _on_install_hook_click(self):
         self._save_config_from_ui()
@@ -1503,14 +1578,21 @@ class TikTokAutoRestartApp:
         append_event_log(self.ipc_dir, "HOOK_INSTALL", f"Đã kích hoạt Hook thành công vào {len(preloads)} phiên bản.", {})
         self._refresh_hook_status_ui()
 
-        if is_tiktok_studio_running():
+        if self._is_active_profile_running():
             if messagebox.askyesno(
-                "Khởi động lại TikTok LIVE Studio",
-                "Đã gắn Hook thành công!\n\nTikTok LIVE Studio đang mở sẵn nên cần khởi động lại 1 lần để nạp Hook.\nBạn có muốn khởi động lại TikTok LIVE Studio ngay không?",
+                f"Khởi động lại {self.active_profile_label}",
+                f"Đã gắn Hook thành công (dùng chung cho mọi Profile)!\n\n"
+                f"'{self.active_profile_label}' đang mở sẵn nên cần khởi động lại 1 lần để nạp Hook mới.\n"
+                f"Bạn có muốn khởi động lại RIÊNG '{self.active_profile_label}' ngay không?\n"
+                f"(Không ảnh hưởng các Studio khác đang phát LIVE)",
             ):
                 self._perform_restart_studio()
         else:
-            messagebox.showinfo("Thành công", "Đã kích hoạt Hook thành công! Hãy mở TikTok LIVE Studio để bắt đầu sử dụng.")
+            messagebox.showinfo(
+                "Thành công",
+                f"Đã kích hoạt Hook thành công (dùng chung cho tất cả Studio)!\n\n"
+                f"Hãy bấm nút '▶ Mở' ở thẻ '{self.active_profile_label}' bên cột trái để mở Studio này.",
+            )
 
     def _on_uninstall_hook_click(self):
         preloads = self.studio_info.get("preload_files") or []
@@ -1529,10 +1611,30 @@ class TikTokAutoRestartApp:
         messagebox.showinfo("Đã khôi phục gốc", "Đã gỡ Hook và khôi phục nguyên trạng TikTok LIVE Studio.")
 
     def _perform_restart_studio(self):
+        # When a cloned Profile (#1, #2...) is selected, restart ONLY that Profile — NEVER kill Studio Gốc!
+        if self.active_profile_id > 0 and hasattr(self, "multi_profile_ctrl"):
+            pid = self.active_profile_id
+            label = self.active_profile_label
+            ipc_dir = self.ipc_dir
+
+            def _worker():
+                self.multi_profile_ctrl.manager.stop_profile(pid)
+                time.sleep(0.8)
+                ok, msg = self.multi_profile_ctrl.manager.launch_profile(pid)
+                append_event_log(ipc_dir, "STUDIO_RESTART", f"Khởi động lại riêng '{label}': {msg}", {})
+                if not ok:
+                    try:
+                        self.root.after(0, lambda m=msg: messagebox.showwarning("Không thể mở Profile", m))
+                    except Exception:
+                        pass
+
+            threading.Thread(target=_worker, daemon=True).start()
+            return
+
         exe = self.studio_info.get("exe_path")
         res = restart_tiktok_studio(exe)
         if res.get("success"):
-            append_event_log(self.ipc_dir, "STUDIO_RESTART", "Đã khởi động lại TikTok LIVE Studio.", {})
+            append_event_log(self.ipc_dir, "STUDIO_RESTART", "Đã khởi động lại TikTok LIVE Studio Gốc.", {})
         elif res.get("needs_admin"):
             run_elevated_hook_action(
                 Path(__file__).resolve(),
@@ -1540,13 +1642,22 @@ class TikTokAutoRestartApp:
                 self.studio_info.get("preload_files") or [],
                 exe_path=exe,
             )
-            append_event_log(self.ipc_dir, "STUDIO_RESTART", "Đã gửi lệnh khởi động lại TikTok LIVE Studio với quyền Admin (UAC).", {})
+            append_event_log(self.ipc_dir, "STUDIO_RESTART", "Đã gửi lệnh khởi động lại TikTok LIVE Studio Gốc với quyền Admin (UAC).", {})
         else:
             messagebox.showerror("Lỗi khởi động lại", res.get("error", "Không thể khởi động lại TikTok LIVE Studio."))
 
     def _on_restart_studio_click(self):
-        if messagebox.askyesno("Xác nhận", "Bạn có muốn đóng và mở lại TikTok LIVE Studio ngay không?"):
+        if messagebox.askyesno(
+            "Xác nhận khởi động lại",
+            f"Bạn có muốn đóng và mở lại RIÊNG '{self.active_profile_label}' ngay không?\n"
+            f"(Các Studio/Profile khác đang chạy sẽ KHÔNG bị ảnh hưởng)",
+        ):
             self._perform_restart_studio()
+
+    def _on_reset_breaker_click(self):
+        self.watcher.issue_command("RESET_BREAKER")
+        if hasattr(self, "multi_profile_ctrl"):
+            self.multi_profile_ctrl.follower_goals.clear_profile(f"p_{self.active_profile_id}")
 
     def _on_test_restart_click(self):
         self._save_config_from_ui()
@@ -1604,7 +1715,12 @@ class TikTokAutoRestartApp:
     def _on_switch_video_now_click(self):
         self._save_config_from_ui()
         lib_dir = self.config.get("video_library_dir", "")
-        res = pick_next_video(lib_dir, self.video_state_path)
+        res = pick_next_video(
+            lib_dir,
+            self.video_state_path,
+            profile_key=f"p_{self.active_profile_id}",
+            shared_claims_path=app_data_dir() / "shared_video_claims.json",
+        )
         if not res.get("success"):
             messagebox.showwarning("Kho Video", res.get("error", "Không thể chọn video tiếp theo"))
             return
@@ -1695,6 +1811,8 @@ class TikTokAutoRestartApp:
             sched_max = max(sched_min, int(self.var_sched_restart_max.get().strip()))
         except ValueError:
             sched_max = max(sched_min, 40)
+        follower_goal_target = sanitize_follower_target(self.var_follower_goal_target.get(), default=1000)
+        self.var_follower_goal_target.set(str(follower_goal_target))
 
         greetings = parse_greeting_list(self.var_chat_greetings.get())
         chat_messages = parse_comment_lines(self.txt_chat_messages.get("1.0", tk.END))
@@ -1727,6 +1845,8 @@ class TikTokAutoRestartApp:
                 "scheduled_restart_enabled": bool(self.var_sched_restart_enabled.get()),
                 "scheduled_restart_min_min": sched_min,
                 "scheduled_restart_max_min": sched_max,
+                "follower_goal_enabled": bool(self.var_follower_goal_enabled.get()),
+                "follower_goal_target": follower_goal_target,
                 "machine_name": self.var_machine.get().strip() or "PC-LIVE",
                 "telegram_bot_token": self.var_tg_token.get().strip(),
                 "telegram_chat_id": self.var_tg_chat.get().strip(),
@@ -1759,12 +1879,18 @@ class TikTokAutoRestartApp:
         self._refresh_video_summary_ui()
         self._refresh_title_summary_ui()
         if hasattr(self, "multi_profile_ctrl"):
+            self.multi_profile_ctrl.follower_goals.clear_profile(f"p_{self.active_profile_id}")
             self.multi_profile_ctrl.refresh_video_badges()
 
     def _on_switch_title_now_click(self):
         self._save_config_from_ui()
         pool = self.config.get("live_title_pool") or []
-        res = pick_next_title(pool, self.title_state_path)
+        res = pick_next_title(
+            pool,
+            self.title_state_path,
+            profile_key=f"p_{self.active_profile_id}",
+            shared_claims_path=app_data_dir() / "shared_title_claims.json",
+        )
         if not res.get("success"):
             messagebox.showwarning("Tiêu Đề LIVE", res.get("error", "Không thể chọn tiêu đề tiếp theo"))
             return
@@ -1802,7 +1928,7 @@ class TikTokAutoRestartApp:
         )
 
     def _on_copy_marquee_url_click(self):
-        url = self.marquee_server.marquee_url
+        url = self.marquee_server.marquee_url_for(f"p_{self.active_profile_id}")
         try:
             self.root.clipboard_clear()
             self.root.clipboard_append(url)
@@ -1816,7 +1942,7 @@ class TikTokAutoRestartApp:
 
     def _on_add_marquee_source_click(self):
         self._save_config_from_ui()
-        url = self.marquee_server.marquee_url
+        url = self.marquee_server.marquee_url_for(f"p_{self.active_profile_id}")
         self.watcher.issue_command("ADD_MARQUEE_SOURCE", {"url": url})
         append_event_log(
             self.ipc_dir,
@@ -1881,6 +2007,11 @@ class TikTokAutoRestartApp:
             self.lbl_active_profile.configure(text=f"  [Đang cấu hình: {label}]")
             if hasattr(self, "lbl_right_profile"):
                 self.lbl_right_profile.configure(text=f"⚙ CẤU HÌNH RIÊNG: {label}")
+            if hasattr(self, "btn_edit_profile_proxy"):
+                if int(p_id) > 0:
+                    self.btn_edit_profile_proxy.pack(side=tk.RIGHT, padx=(0, 6))
+                else:
+                    self.btn_edit_profile_proxy.pack_forget()
             self.var_enabled.set(bool(cfg.get("enabled", True)))
             self.var_cooldown_min.set(str(cfg.get("cooldown_min_sec", 30)))
             self.var_cooldown_max.set(str(cfg.get("cooldown_max_sec", 40)))
@@ -1888,6 +2019,18 @@ class TikTokAutoRestartApp:
             self.var_max_hour.set(str(cfg.get("max_restarts_per_hour", 5)))
             self.var_filter_mode.set(str(cfg.get("filter_mode", "strict_restriction")))
             self.var_auto_rehook.set(bool(cfg.get("auto_rehook", True)))
+            self.var_disable_allow_gifts.set(bool(cfg.get("disable_allow_gifts_before_live", True)))
+            self.var_enable_auto_post.set(bool(cfg.get("enable_auto_post_before_live", True)))
+            self.var_sched_restart_enabled.set(bool(cfg.get("scheduled_restart_enabled", False)))
+            self.var_sched_restart_min.set(str(cfg.get("scheduled_restart_min_min", 30)))
+            self.var_sched_restart_max.set(str(cfg.get("scheduled_restart_max_min", 40)))
+            self.var_follower_goal_enabled.set(bool(cfg.get("follower_goal_enabled", False)))
+            self.var_follower_goal_target.set(
+                str(sanitize_follower_target(cfg.get("follower_goal_target", 1000), default=1000))
+            )
+            self.var_machine.set(str(cfg.get("machine_name", "PC-LIVE")))
+            self.var_tg_token.set(str(cfg.get("telegram_bot_token", "")))
+            self.var_tg_chat.set(str(cfg.get("telegram_chat_id", "")))
             # Video Library per-profile fields
             self.var_video_enabled.set(bool(cfg.get("video_rotation_enabled", False)))
             self.var_video_source_name.set(str(cfg.get("video_source_name", "")))
@@ -1904,14 +2047,20 @@ class TikTokAutoRestartApp:
             self.txt_chat_messages.delete("1.0", tk.END)
             if cfg.get("auto_chat_messages"):
                 self.txt_chat_messages.insert("1.0", "\n".join(cfg["auto_chat_messages"]))
+            self.lbl_chat_msg_count.configure(text=f"Đang có: {len(cfg.get('auto_chat_messages') or [])} câu")
             # Title Rotation per-profile fields
             self.var_title_rotation_enabled.set(bool(cfg.get("title_rotation_enabled", False)))
             self.txt_live_titles.delete("1.0", tk.END)
             if cfg.get("live_title_pool"):
                 self.txt_live_titles.insert("1.0", "\n".join(cfg["live_title_pool"]))
+            self.lbl_title_count.configure(text=f"Đang có: {len(cfg.get('live_title_pool') or [])} tiêu đề")
             # Marquee per-profile fields
             self.var_marquee_enabled.set(bool(cfg.get("marquee_enabled", True)))
             self.var_marquee_interleave.set(bool(cfg.get("marquee_interleave_positive", True)))
+            mq_mode = str(cfg.get("marquee_filter_mode", "block_toxic"))
+            self.var_marquee_filter_label.set(
+                self._mq_filter_key_to_label.get(mq_mode, "Chặn tiêu cực & toxic (Khuyên dùng)")
+            )
             self.var_marquee_template.set(str(cfg.get("marquee_template", DEFAULT_MARQUEE_TEMPLATE)))
             self.var_marquee_idle_text.set(str(cfg.get("marquee_idle_text", DEFAULT_MARQUEE_IDLE_TEXT)))
             self.var_marquee_font_size.set(str(cfg.get("marquee_font_size", 26)))
@@ -1921,8 +2070,19 @@ class TikTokAutoRestartApp:
         except Exception:
             pass
         self._last_event_sig = None
+        self._last_proc_check_ts = 0.0
         self._refresh_video_summary_ui()
         self._refresh_title_summary_ui()
+
+    def _on_edit_active_profile_click(self):
+        if self.active_profile_id <= 0 or not hasattr(self, "multi_profile_ctrl"):
+            messagebox.showinfo(
+                "Studio Gốc (Mặc định)",
+                "Studio Gốc dùng trực tiếp mạng máy thật (không gắn Proxy).\n"
+                "Hãy chọn hoặc tạo Profile (#1, #2...) ở cột trái để gắn & sửa Proxy riêng!",
+            )
+            return
+        self.multi_profile_ctrl._edit_profile(self.active_profile_id)
 
     def _apply_config_to_all_profiles(self):
         self._save_config_from_ui()
@@ -2315,7 +2475,7 @@ class TikTokAutoRestartApp:
             if status in ("WAITING_COOLDOWN", "STOPPING"):
                 rem = state.get("countdown_remaining", 0)
                 label_text = f"⏳ ĐANG NGHỈ CHỜ PHÁT LẠI: Còn {rem} giây... ({reason})"
-            elif status in ("PAUSED_BREAKER", "PAUSED_FATAL") and reason:
+            elif status in ("PAUSED_BREAKER", "PAUSED_FATAL", "PAUSED_GOAL") and reason:
                 label_text = f"{label_text} — {reason}"
 
             self.state_banner.configure(text=label_text, fg=color)
@@ -2332,14 +2492,17 @@ class TikTokAutoRestartApp:
                 now_sec = time.time()
                 if now_sec - self._last_proc_check_ts >= 5.0:
                     self._last_proc_check_ts = now_sec
-                    self._last_studio_running = is_tiktok_studio_running()
+                    self._last_studio_running = self._is_active_profile_running()
                 if self._last_studio_running:
                     self.lbl_heartbeat.configure(
-                        text="⚠️ TikTok LIVE Studio đang mở nhưng chưa nạp Hook (Hãy bấm Khởi động lại App)",
+                        text=f"⚠️ {self.active_profile_label} đang mở nhưng chưa nạp Hook (Hãy bấm Khởi động lại App)",
                         fg="#ffb800",
                     )
                 else:
-                    self.lbl_heartbeat.configure(text="⚪ TikTok LIVE Studio đang tắt", fg="#9ea4b8")
+                    self.lbl_heartbeat.configure(
+                        text=f"⚪ {self.active_profile_label} đang tắt — Bấm '▶ Mở' bên cột trái để mở",
+                        fg="#9ea4b8",
+                    )
 
             now_vid_ts = time.time()
             if now_vid_ts - self._last_video_summary_ts >= 3.0:
@@ -2367,6 +2530,39 @@ class TikTokAutoRestartApp:
             else:
                 self.lbl_scheduled_restart.configure(text="", fg="#9ea4b8")
 
+            # Update Follower Goal progress label
+            if self.config.get("follower_goal_enabled"):
+                tgt_f = sanitize_follower_target(self.config.get("follower_goal_target", 1000), default=1000)
+                cur_f = (
+                    self.multi_profile_ctrl.get_follower_count(self.active_profile_id)
+                    if hasattr(self, "multi_profile_ctrl")
+                    else None
+                )
+                if cur_f is None and isinstance(state.get("channel_info"), dict):
+                    raw_fc = state["channel_info"].get("follower_count")
+                    if raw_fc is not None:
+                        try:
+                            cur_f = int(raw_fc)
+                        except (TypeError, ValueError):
+                            cur_f = None
+                if status == "PAUSED_GOAL":
+                    self.lbl_follower_goal_status.configure(
+                        text=f"✅ Đã đạt mục tiêu {tgt_f:,} follow!",
+                        fg="#00e676",
+                    )
+                elif cur_f is not None:
+                    self.lbl_follower_goal_status.configure(
+                        text=f"🎯 Hiện tại: {cur_f:,} / {tgt_f:,}",
+                        fg="#00e676" if cur_f >= tgt_f else "#00f2ea",
+                    )
+                else:
+                    self.lbl_follower_goal_status.configure(
+                        text=f"🎯 Mục tiêu: {tgt_f:,} (đang đọc số follow...)",
+                        fg="#9ea4b8",
+                    )
+            else:
+                self.lbl_follower_goal_status.configure(text="", fg="#9ea4b8")
+
             # Update Auto-Chat live status
             chat_cnt = state.get("chat_sent_count", 0)
             last_chat = state.get("last_chat_text", "")
@@ -2391,7 +2587,7 @@ class TikTokAutoRestartApp:
                 )
 
             # Update Live Marquee stats
-            mq_payload = self.marquee_server.get_current_payload()
+            mq_payload = self.marquee_server.get_current_payload(f"p_{self.active_profile_id}")
             mq_stats = mq_payload.get("stats") or {}
             if mq_stats.get("total_raw", 0) > 0:
                 self.lbl_marquee_status.configure(

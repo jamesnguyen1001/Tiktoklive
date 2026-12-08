@@ -110,16 +110,19 @@ class ChannelStatsCache:
             entry = self._cache.get(key)
             return dict(entry[1]) if entry else None
 
-    def ensure_fresh_async(self, unique_id: str) -> dict[str, Any] | None:
+    def ensure_fresh_async(
+        self, unique_id: str, ttl_override: float | None = None
+    ) -> dict[str, Any] | None:
         uid = clean_unique_id(unique_id)
         key = uid.lower()
         if not key:
             return None
+        ttl = self.ttl_seconds if ttl_override is None else max(10.0, float(ttl_override))
         now = time.time()
         with self._lock:
             entry = self._cache.get(key)
             cached = dict(entry[1]) if entry else None
-            if entry and (now - entry[0]) < self.ttl_seconds:
+            if entry and (now - entry[0]) < ttl:
                 return cached
             if key not in self._in_flight:
                 self._in_flight.add(key)
@@ -138,3 +141,67 @@ class ChannelStatsCache:
         finally:
             with self._lock:
                 self._in_flight.discard(key)
+
+
+_ACTIVE_GOAL_STATUSES = frozenset({"LIVE", "WAITING_COOLDOWN", "STOPPING", "STARTING"})
+
+
+def sanitize_follower_target(raw: Any, default: int = 1000) -> int:
+    """Parse a positive integer follower target, falling back to default if invalid or <= 0."""
+    try:
+        cleaned = str(raw).replace(",", "").replace(".", "").replace(" ", "").strip()
+        val = int(cleaned)
+        return val if val > 0 else int(default)
+    except (TypeError, ValueError):
+        return int(default)
+
+
+class FollowerGoalTracker:
+    """Per-profile deduplicated evaluator that triggers once when follower_count >= target."""
+
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self._triggered: dict[str, tuple[str, int]] = {}
+
+    def clear_profile(self, profile_key: str) -> None:
+        with self._lock:
+            self._triggered.pop(str(profile_key), None)
+
+    def check(
+        self,
+        profile_key: str,
+        config: dict[str, Any] | None,
+        current_followers: int | None,
+        status: str,
+        unique_id: str = "",
+    ) -> dict[str, Any] | None:
+        if not config or not config.get("follower_goal_enabled"):
+            return None
+        target = sanitize_follower_target(config.get("follower_goal_target"), default=0)
+        if target <= 0:
+            return None
+        if current_followers is None or isinstance(current_followers, bool):
+            return None
+        try:
+            cur_int = int(current_followers)
+        except (TypeError, ValueError):
+            return None
+        if cur_int < 0 or cur_int < target:
+            return None
+        if str(status or "").upper() not in _ACTIVE_GOAL_STATUSES:
+            return None
+
+        pkey = str(profile_key)
+        uid_clean = clean_unique_id(unique_id)
+        sig = (uid_clean.lower(), target)
+        with self._lock:
+            if self._triggered.get(pkey) == sig:
+                return None
+            self._triggered[pkey] = sig
+
+        return {
+            "profile_key": pkey,
+            "unique_id": uid_clean,
+            "current_followers": cur_int,
+            "target_followers": target,
+        }

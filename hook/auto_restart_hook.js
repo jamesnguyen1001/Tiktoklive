@@ -12,6 +12,7 @@ const HOOK_VERSION = "3.0.0";
  */
 
 function createCoreModule() {
+  const HOOK_VERSION = "3.0.0";
   const IGNORE_KEYWORDS = [
     "đã được khôi phục",
     "sau khi thời gian hạn chế kết thúc",
@@ -462,7 +463,7 @@ function createCoreModule() {
     }
 
     syncLiveStatus(currentlyLive) {
-      if (this.state === "PAUSED_BREAKER" || this.state === "PAUSED_FATAL") {
+      if (this.state === "PAUSED_BREAKER" || this.state === "PAUSED_FATAL" || this.state === "PAUSED_GOAL") {
         return;
       }
       if (currentlyLive) {
@@ -519,6 +520,37 @@ function createCoreModule() {
       this._emitState();
     }
 
+    triggerGoalStop(reason, meta = null) {
+      this._clearTimers();
+      this.countdownRemaining = 0;
+      this.startRetryCount = 0;
+      const cleanReason = reason || "Đã đạt mục tiêu Follow";
+      this.lastViolationReason = cleanReason;
+      this.state = "PAUSED_GOAL";
+      let liveNow = false;
+      try {
+        liveNow = Boolean(this.isLiveFn());
+      } catch (_) {}
+      if (liveNow) {
+        try {
+          this.stopLiveFn();
+        } catch (err) {
+          this.onLogEvent(
+            "ERROR",
+            "Lỗi khi tắt LIVE sau khi đạt mục tiêu Follow: " + (err && err.message ? err.message : String(err)),
+            {}
+          );
+        }
+      }
+      this.onLogEvent(
+        "FOLLOWER_GOAL_REACHED",
+        `🎯 ĐẠT MỤC TIÊU FOLLOW (${cleanReason}) -> Đã tắt LIVE và dừng tự động phát lại!`,
+        Object.assign({ reason: cleanReason }, meta || {})
+      );
+      this._emitState();
+      return true;
+    }
+
     triggerRestriction(reason, isManualTest = false, meta = null) {
       if (!this.config.enabled && !isManualTest) {
         return false;
@@ -538,7 +570,8 @@ function createCoreModule() {
           this.state === "WAITING_COOLDOWN" ||
           this.state === "STARTING" ||
           this.state === "PAUSED_BREAKER" ||
-          this.state === "PAUSED_FATAL")
+          this.state === "PAUSED_FATAL" ||
+          this.state === "PAUSED_GOAL")
       ) {
         return false;
       }
@@ -2706,6 +2739,28 @@ if (typeof process !== "undefined" && process.versions && process.versions.elect
 
             function readChannelInfo() {
               try {
+                const svc = resolveStudioService();
+                const snap = svc && svc.user && svc.user.anchorInfo && typeof svc.user.anchorInfo.getSnapshot === 'function'
+                  ? (svc.user.anchorInfo.getSnapshot() || {})
+                  : null;
+                if (snap) {
+                  const sUid = snap.display_id || snap.displayId || snap.unique_id || '';
+                  if (sUid && !String(sUid).includes(' ')) {
+                    cachedChannelInfo.unique_id = String(sUid).replace(/^@/, '');
+                  }
+                  if (snap.nickname) {
+                    cachedChannelInfo.nickname = String(snap.nickname);
+                  }
+                  const rawFc =
+                    (snap.follow_info && snap.follow_info.follower_count) ??
+                    (snap.followInfo && snap.followInfo.followerCount) ??
+                    snap.follower_count ??
+                    snap.followerCount ??
+                    (snap.stats && snap.stats.follower_count);
+                  if (rawFc !== undefined && rawFc !== null && Number.isFinite(Number(rawFc))) {
+                    cachedChannelInfo.follower_count = Number(rawFc);
+                  }
+                }
                 const nickEl = document.querySelector('[class*="nickname-"]');
                 if (nickEl) {
                   const txt = (nickEl.innerText || '').trim();
@@ -2768,8 +2823,9 @@ if (typeof process !== "undefined" && process.versions && process.versions.elect
               const flag = Boolean(disabled);
               let applied = false;
               try {
-                if (window.service && window.service.streamSetting && typeof window.service.streamSetting.setDisableHotkeys === 'function') {
-                  window.service.streamSetting.setDisableHotkeys(flag);
+                const svc = resolveStudioService() || window.service;
+                if (svc && svc.streamSetting && typeof svc.streamSetting.setDisableHotkeys === 'function') {
+                  svc.streamSetting.setDisableHotkeys(flag);
                   applied = true;
                 }
               } catch (_) {}
@@ -2845,6 +2901,12 @@ if (typeof process !== "undefined" && process.versions && process.versions.elect
                   const r = msg.payload.reason || 'Phát hiện cửa sổ Captcha';
                   recordRestrictionAlert('CAPTCHA', r, '');
                   engine.triggerFatal(r);
+                } else if (cmd === 'STOP_FOLLOWER_GOAL') {
+                  const curF = msg.payload.current_followers;
+                  const tgtF = msg.payload.target_followers;
+                  const uidF = msg.payload.unique_id ? ('@' + msg.payload.unique_id) : '';
+                  const r = msg.payload.reason || ('Đạt mục tiêu ' + curF + '/' + tgtF + ' follow' + (uidF ? ' (' + uidF + ')' : ''));
+                  engine.triggerGoalStop(r, msg.payload);
                 } else if (cmd === 'DISABLE_HOTKEYS') {
                   setStudioHotkeysDisabled(true);
                 } else if (cmd === 'ENABLE_HOTKEYS') {
@@ -2891,7 +2953,7 @@ if (typeof process !== "undefined" && process.versions && process.versions.elect
                 engine.triggerRestriction('Bấm nút Test trong App', true);
               });
               document.getElementById('tt-ar-cancel-btn').addEventListener('click', () => {
-                if (engine.state === 'PAUSED_BREAKER' || engine.state === 'PAUSED_FATAL') {
+                if (engine.state === 'PAUSED_BREAKER' || engine.state === 'PAUSED_FATAL' || engine.state === 'PAUSED_GOAL') {
                   engine.resetBreaker();
                 } else {
                   engine.cancelCooldown();
@@ -2920,6 +2982,11 @@ if (typeof process !== "undefined" && process.versions && process.versions.elect
                 dot.style.background = '#00f2ea';
                 txt.textContent = \`Đang bật lại LIVE... (Lần #\${snap.restart_count_total})\`;
                 cancelBtn.style.display = 'none';
+              } else if (snap.status === 'PAUSED_GOAL') {
+                dot.style.background = '#00e676';
+                txt.textContent = \`🎯 ĐẠT MỤC TIÊU: \${snap.last_violation_reason}\`;
+                cancelBtn.textContent = 'Mở khóa';
+                cancelBtn.style.display = 'inline-block';
               } else if (snap.status === 'PAUSED_BREAKER' || snap.status === 'PAUSED_FATAL') {
                 dot.style.background = '#ff3b5c';
                 txt.textContent = \`TẠM DỪNG BẢO VỆ: \${snap.last_violation_reason}\`;
@@ -2950,9 +3017,21 @@ if (typeof process !== "undefined" && process.versions && process.versions.elect
 
         try {
           if (electron.webFrame && typeof electron.webFrame.executeJavaScript === "function") {
-            electron.webFrame.executeJavaScript(mainWorldScript).catch(() => {});
+            electron.webFrame.executeJavaScript(mainWorldScript).catch((err) => {
+              appendEventLogSync(
+                "HOOK_INJECT_ERROR",
+                "Lỗi nạp Main-World Hook: " + (err && err.message ? err.message : String(err)),
+                {}
+              );
+            });
           }
-        } catch (_) {}
+        } catch (err) {
+          appendEventLogSync(
+            "HOOK_INJECT_ERROR",
+            "Lỗi ngoại lệ nạp Main-World Hook: " + (err && err.message ? err.message : String(err)),
+            {}
+          );
+        }
       };
 
       injectToMainWorld();
