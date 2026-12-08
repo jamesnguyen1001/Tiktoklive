@@ -2496,7 +2496,11 @@ if (typeof process !== "undefined" && process.versions && process.versions.elect
                 updateFloatingPill(merged);
               },
               onLogEvent: (eventType, message, extra) => {
-                postToPreload('APPEND_EVENT', { eventType, message, extra });
+                const mergedExtra = Object.assign({}, extra || {});
+                if (!mergedExtra.unique_id && typeof cachedChannelInfo !== 'undefined' && cachedChannelInfo && cachedChannelInfo.unique_id) {
+                  mergedExtra.unique_id = cachedChannelInfo.unique_id;
+                }
+                postToPreload('APPEND_EVENT', { eventType, message, extra: mergedExtra });
               }
             });
 
@@ -2506,7 +2510,11 @@ if (typeof process !== "undefined" && process.versions && process.versions.elect
                 postToPreload('WRITE_STATE', buildCombinedSnapshot());
               },
               onLogEvent: (eventType, message, extra) => {
-                postToPreload('APPEND_EVENT', { eventType, message, extra });
+                const mergedExtra = Object.assign({}, extra || {});
+                if (!mergedExtra.unique_id && typeof cachedChannelInfo !== 'undefined' && cachedChannelInfo && cachedChannelInfo.unique_id) {
+                  mergedExtra.unique_id = cachedChannelInfo.unique_id;
+                }
+                postToPreload('APPEND_EVENT', { eventType, message, extra: mergedExtra });
               }
             });
 
@@ -2781,6 +2789,8 @@ if (typeof process !== "undefined" && process.versions && process.versions.elect
               const mergedSnap = buildCombinedSnapshot();
               mergedSnap.hook_version = '${HOOK_VERSION}';
               mergedSnap.channel_info = readChannelInfo();
+              refreshTikTokViolationRecord(mergedSnap.channel_info.unique_id);
+              mergedSnap.violation_summary = Object.assign({}, cachedViolationSummary);
               mergedSnap.live_stats = readLiveStats(engine.state === 'LIVE', engine.liveStartedAt);
               if (activeRestrictionAlert) mergedSnap.restriction_alert = activeRestrictionAlert;
               postToPreload('WRITE_STATE', mergedSnap);
@@ -2788,8 +2798,36 @@ if (typeof process !== "undefined" && process.versions && process.versions.elect
 
             let activeRestrictionAlert = null;
             let cachedChannelInfo = { unique_id: '', nickname: '', follower_count: null };
+            let cachedViolationSummary = { tiktok_record_count: null, unique_id: '', last_fetch_ts: 0 };
             let lastPassportFetchTs = 0;
             let lastCaptchaDomTriggerTs = 0;
+
+            function refreshTikTokViolationRecord(curUid) {
+              try {
+                const uid = String(curUid || '').trim().toLowerCase();
+                if (!uid) return;
+                const now = Date.now();
+                if (cachedViolationSummary.unique_id === uid && now - cachedViolationSummary.last_fetch_ts < 600000) {
+                  return;
+                }
+                const req = resolveStudioRequestClient();
+                if (!req || typeof req.get !== 'function') return;
+                cachedViolationSummary.unique_id = uid;
+                cachedViolationSummary.last_fetch_ts = now;
+                Promise.resolve(req.get('/webcast/live_center/violation_record/', { params: { page_num: 1, page_size: 20 } }))
+                  .then((resp) => {
+                    if (!resp || Number(resp.status_code) !== 0 || !resp.data) return;
+                    const d = resp.data;
+                    const list = d.records || d.violation_records || d.list || d.items;
+                    if (typeof d.total === 'number') {
+                      cachedViolationSummary.tiktok_record_count = d.total;
+                    } else if (Array.isArray(list)) {
+                      cachedViolationSummary.tiktok_record_count = list.length;
+                    }
+                  })
+                  .catch(() => {});
+              } catch (_) {}
+            }
 
             function recordRestrictionAlert(severity, reason, rawText) {
               activeRestrictionAlert = {

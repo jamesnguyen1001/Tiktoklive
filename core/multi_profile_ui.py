@@ -32,9 +32,14 @@ from core.manager_core import (
     set_studio_disable_hotkeys,
 )
 from core.monitor_service import MultiProfileMonitor, send_telegram_alert
-from core.paths import default_studio_data_dir
+from core.paths import app_data_dir, default_studio_data_dir
 from core.proxy_helper import check_proxy_connection, stop_all_proxy_forwarders
 from core.shutdown_timer import ShutdownTimers, format_remaining, parse_when
+from core.violation_stats import (
+    ViolationStatsTracker,
+    format_violation_badge,
+    parse_tiktok_30d_suspensions_from_logs,
+)
 from core.window_manager import (
     hide_floating_overlays,
     restore_hidden_overlays,
@@ -426,12 +431,14 @@ class MultiProfileTabController:
         self.monitor = MultiProfileMonitor(hook_js_path=self.hook_js_path)
         self.channel_cache = ChannelStatsCache(ttl_seconds=90.0)
         self.follower_goals = FollowerGoalTracker()
+        self.violation_tracker = ViolationStatsTracker(app_data_dir() / "violation_history.json")
         self.selected_profile_id: int = 0
         self._cards: dict[int, dict[str, Any]] = {}
         self._channel_ids: dict[int, str] = {}
         self._follower_counts: dict[int, int] = {}
         self._is_live_map: dict[int, bool] = {}
         self._pending_auto_live: dict[int, threading.Event] = {}
+        self._last_vio_log_scan: dict[int, float] = {}
         self._poll_busy = False
         self._closing = False
         self._last_overlay_hide = 0.0
@@ -669,7 +676,7 @@ class MultiProfileTabController:
         lbl_ar.pack(side=tk.RIGHT)
 
         row_meta = tk.Frame(card, bg=C_CARD)
-        row_meta.pack(fill=tk.X, pady=(1, 4))
+        row_meta.pack(fill=tk.X, pady=(1, 2))
         lbl_video = tk.Label(
             row_meta,
             text=self._profile_video_label(p_id),
@@ -680,6 +687,18 @@ class MultiProfileTabController:
         lbl_video.pack(side=tk.LEFT)
         lbl_meta = tk.Label(row_meta, text=meta, bg=C_CARD, fg=C_SUB, font=("Segoe UI", 8))
         lbl_meta.pack(side=tk.RIGHT)
+
+        row_vio = tk.Frame(card, bg=C_CARD)
+        row_vio.pack(fill=tk.X, pady=(0, 3))
+        lbl_vio = tk.Label(
+            row_vio,
+            text="🛡 0 vi phạm",
+            bg=C_CARD,
+            fg=C_GREEN,
+            font=("Segoe UI", 8, "bold"),
+            anchor=tk.W,
+        )
+        lbl_vio.pack(side=tk.LEFT)
 
         lbl_timer = tk.Label(card, text="", bg=C_CARD, fg=C_AMBER, font=("Segoe UI", 8, "bold"))
 
@@ -722,7 +741,7 @@ class MultiProfileTabController:
             _b(btns_row2, "🗑", lambda pid=p_id: self._delete_profile(pid), C_RED)
 
         # Clicking anywhere on the card selects this profile immediately!
-        for clickable in (card, top, lbl_title, row_info, lbl_chan, row_meta, lbl_video, lbl_meta):
+        for clickable in (card, top, lbl_title, row_info, lbl_chan, row_meta, lbl_video, lbl_meta, row_vio, lbl_vio):
             clickable.bind("<Button-1>", lambda _e, pid=p_id: self._select_profile(pid))
             if not is_default:
                 clickable.bind("<Double-Button-1>", lambda _e, pid=p_id: self._edit_profile(pid))
@@ -733,6 +752,7 @@ class MultiProfileTabController:
             "lbl_ar": lbl_ar,
             "lbl_chan": lbl_chan,
             "lbl_video": lbl_video,
+            "lbl_vio": lbl_vio,
             "lbl_alert": lbl_alert,
             "lbl_timer": lbl_timer,
             "btns": btns,
@@ -1205,6 +1225,34 @@ class MultiProfileTabController:
                 daemon=True,
             ).start()
 
+    def _collect_violation_summary(
+        self,
+        p_id: int,
+        ipc_dir: Path,
+        logs_dir: Path,
+        state: dict[str, Any],
+        now: float,
+    ) -> dict[str, Any]:
+        ch = state.get("channel_info") if isinstance(state.get("channel_info"), dict) else {}
+        uid = clean_unique_id(ch.get("unique_id", "")) or self._channel_ids.get(p_id, "")
+        pkey = f"p_{p_id}"
+        self.violation_tracker.ingest_events_file(ipc_dir / "events.jsonl", profile_key=pkey, active_uid=uid)
+
+        tk_30d: int | None = None
+        if now - self._last_vio_log_scan.get(p_id, 0.0) >= 30.0:
+            self._last_vio_log_scan[p_id] = now
+            tk_30d = parse_tiktok_30d_suspensions_from_logs(logs_dir)
+
+        vsum = state.get("violation_summary") if isinstance(state.get("violation_summary"), dict) else {}
+        tk_rec = vsum.get("tiktok_record_count")
+        if not isinstance(tk_rec, int) or isinstance(tk_rec, bool):
+            tk_rec = None
+        if tk_30d is not None or tk_rec is not None:
+            self.violation_tracker.update_tiktok_meta(
+                uid, pkey, tiktok_30d_suspensions=tk_30d, tiktok_record_count=tk_rec
+            )
+        return self.violation_tracker.get_summary(uid, pkey)
+
     def _bg_poll_worker(
         self,
         hide_overlay: bool,
@@ -1227,12 +1275,14 @@ class MultiProfileTabController:
             orig_running, running_ids = self.manager.get_running_status_snapshot()
             states: dict[int, dict[str, Any]] = {}
             cfgs: dict[int, dict[str, Any]] = {}
+            vio_summaries: dict[int, dict[str, Any]] = {}
 
             ipc0, logs0 = self._default_ipc_and_logs()
             cfg0 = safe_read_json(ipc0 / "config.json", default=dict(g_cfg))
             cfgs[0] = cfg0
             states[0] = self.monitor.get_watcher("p_0", "Studio Gốc", ipc0, logs0).poll_once(cfg0)
             self._check_follower_goal_for_profile(0, "Studio Gốc", ipc0, logs0, cfg0, states[0])
+            vio_summaries[0] = self._collect_violation_summary(0, ipc0, logs0, states[0], now)
 
             for prof in list(self.manager.profiles):
                 cfg_p = safe_read_json(prof.ipc_dir / "config.json", default=default_config())
@@ -1247,10 +1297,15 @@ class MultiProfileTabController:
                 self._check_follower_goal_for_profile(
                     prof.id, prof.name, prof.ipc_dir, prof.logs_dir, cfg_p, states[prof.id]
                 )
+                vio_summaries[prof.id] = self._collect_violation_summary(
+                    prof.id, prof.ipc_dir, prof.logs_dir, states[prof.id], now
+                )
 
             if not self._closing:
                 try:
-                    self.root.after(0, lambda: self._apply_poll_ui(now, orig_running, running_ids, states, cfgs))
+                    self.root.after(
+                        0, lambda: self._apply_poll_ui(now, orig_running, running_ids, states, cfgs, vio_summaries)
+                    )
                 except (tk.TclError, RuntimeError):
                     pass
         finally:
@@ -1263,16 +1318,22 @@ class MultiProfileTabController:
         running_ids: set[int],
         states: dict[int, dict[str, Any]],
         cfgs: dict[int, dict[str, Any]] | None = None,
+        vio_summaries: dict[int, dict[str, Any]] | None = None,
     ) -> None:
         if self._closing:
             return
         cfgs = cfgs or {}
+        vio_summaries = vio_summaries or {}
         for pid, wd in self._cards.items():
             is_run = orig_running if pid == 0 else (pid in running_ids)
             wd["lbl_run"].configure(
                 text="● Đang chạy" if is_run else "○ Đã tắt",
                 fg=C_GREEN if is_run else C_SUB,
             )
+            lbl_vio = wd.get("lbl_vio")
+            if lbl_vio is not None:
+                v_txt, v_fg = format_violation_badge(vio_summaries.get(pid))
+                lbl_vio.configure(text=v_txt, fg=v_fg)
             st = states.get(pid) or {}
             cfg = cfgs.get(pid) or {}
             ar_status = str(st.get("status") or "IDLE")
