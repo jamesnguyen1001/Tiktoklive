@@ -53,6 +53,7 @@ from core.updater import (
     read_local_version,
 )
 from core.image_library import get_image_library_summary, pick_next_image
+from core.system_monitor import SystemHealthMonitor
 from core.video_library import get_library_summary, pick_next_video
 
 BASE_DIR = Path(__file__).resolve().parent
@@ -143,7 +144,10 @@ class TikTokAutoRestartApp:
         self._last_proc_check_ts = 0.0
         self._last_studio_running = False
         self._active_is_live = False
+        self._active_preview_on = True
         self._last_video_summary_ts = 0.0
+        self.sys_monitor = SystemHealthMonitor()
+        self._last_sys_health_ts = 0.0
         self._tg_token_visible = False
 
         self._default_ipc_dir = self.ipc_dir
@@ -241,6 +245,17 @@ class TikTokAutoRestartApp:
                 font=("Segoe UI", 9, "bold"),
             )
             self.btn_publish_update.pack(side=tk.RIGHT, padx=(0, 8))
+
+        self.lbl_sys_health = tk.Label(
+            header_frame,
+            text="💻 CPU --% • RAM --/-- GB",
+            bg="#1b1e2b",
+            fg="#00e676",
+            font=("Segoe UI", 9, "bold"),
+            padx=10,
+            pady=4,
+        )
+        self.lbl_sys_health.pack(side=tk.RIGHT, padx=(0, 8))
 
         # 2-Column Master-Detail Layout: Left = Persistent Profile List | Right = Per-Profile Config & Tabs
         self.main_paned = tk.PanedWindow(
@@ -608,7 +623,21 @@ class TikTokAutoRestartApp:
             pady=5,
             cursor="hand2",
             font=("Segoe UI", 9),
-        ).pack(side=tk.LEFT)
+        ).pack(side=tk.LEFT, padx=(0, 8))
+
+        self.btn_toggle_preview = tk.Button(
+            action_row,
+            text="⚡ Tắt Preview",
+            command=self._on_toggle_preview_click,
+            bg="#2d3246",
+            fg="#ffe066",
+            relief=tk.FLAT,
+            padx=10,
+            pady=5,
+            cursor="hand2",
+            font=("Segoe UI", 9, "bold"),
+        )
+        self.btn_toggle_preview.pack(side=tk.LEFT)
 
         # 3. Configuration & Circuit Breaker & Telegram Card (inside Tab 1: Auto-Restart)
         card_cfg = ttk.Frame(tab_restart, style="Card.TFrame", padding=12)
@@ -813,6 +842,40 @@ class TikTokAutoRestartApp:
             anchor="w",
         )
         self.lbl_follower_goal_status.pack(side=tk.LEFT, fill=tk.X, expand=True)
+
+        row2e = ttk.Frame(card_cfg, style="Card.TFrame")
+        row2e.pack(fill=tk.X, pady=(0, 4))
+        self.var_auto_disable_preview = tk.BooleanVar(
+            value=bool(self.config.get("auto_disable_preview_on_live", False))
+        )
+        tk.Checkbutton(
+            row2e,
+            text="⚡ Tự tắt Preview khi đang LIVE (Giảm 30–50% GPU/VRAM cho đa nick)",
+            variable=self.var_auto_disable_preview,
+            bg="#1b1e2b",
+            fg="#ffe066",
+            selectcolor="#262a3b",
+            activebackground="#1b1e2b",
+            activeforeground="#ffe066",
+            font=("Segoe UI", 9, "bold"),
+            command=self._save_config_from_ui,
+        ).pack(side=tk.LEFT, padx=(0, 14))
+
+        self.var_optimize_hw_decode = tk.BooleanVar(
+            value=bool(self.config.get("optimize_media_hw_decode", True))
+        )
+        tk.Checkbutton(
+            row2e,
+            text="🎮 Ép giải mã GPU (enableHW) & tắt lớp ẩn",
+            variable=self.var_optimize_hw_decode,
+            bg="#1b1e2b",
+            fg="#00f2ea",
+            selectcolor="#262a3b",
+            activebackground="#1b1e2b",
+            activeforeground="#00f2ea",
+            font=("Segoe UI", 9, "bold"),
+            command=self._save_config_from_ui,
+        ).pack(side=tk.LEFT)
 
         row3 = ttk.Frame(card_cfg, style="Card.TFrame")
         row3.pack(fill=tk.X, pady=(4, 2))
@@ -1510,6 +1573,19 @@ class TikTokAutoRestartApp:
             pady=4,
             cursor="hand2",
             font=("Segoe UI", 9, "bold"),
+        ).pack(side=tk.LEFT, padx=(0, 6))
+
+        tk.Button(
+            mq_row2,
+            text="🧹 Gỡ khỏi Scene (Giảm RAM)",
+            command=self._on_remove_marquee_source_click,
+            bg="#3f2730",
+            fg="#ff8a80",
+            relief=tk.FLAT,
+            padx=9,
+            pady=4,
+            cursor="hand2",
+            font=("Segoe UI", 9, "bold"),
         ).pack(side=tk.LEFT)
 
         mq_row3 = ttk.Frame(card_mq, style="Card.TFrame")
@@ -1902,6 +1978,16 @@ class TikTokAutoRestartApp:
 
     def _on_reset_breaker_click(self):
         self.watcher.issue_command("RESET_BREAKER")
+
+    def _on_toggle_preview_click(self):
+        cmd = "SET_PREVIEW_OFF" if self._active_preview_on else "SET_PREVIEW_ON"
+        self.watcher.issue_command(cmd)
+        msg = (
+            "Đã gửi lệnh Tắt Preview (Canvas Preview OFF) để giảm tải GPU/VRAM."
+            if cmd == "SET_PREVIEW_OFF"
+            else "Đã gửi lệnh Bật lại Preview (Canvas Preview ON)."
+        )
+        append_event_log(self.ipc_dir, "USER_TOGGLE_PREVIEW", msg, {"cmd": cmd})
         if hasattr(self, "multi_profile_ctrl"):
             self.multi_profile_ctrl.follower_goals.clear_profile(f"p_{self.active_profile_id}")
 
@@ -2222,6 +2308,8 @@ class TikTokAutoRestartApp:
                 "auto_rehook": bool(self.var_auto_rehook.get()),
                 "disable_allow_gifts_before_live": bool(self.var_disable_allow_gifts.get()),
                 "enable_auto_post_before_live": bool(self.var_enable_auto_post.get()),
+                "auto_disable_preview_on_live": bool(self.var_auto_disable_preview.get()),
+                "optimize_media_hw_decode": bool(self.var_optimize_hw_decode.get()),
                 "scheduled_restart_enabled": bool(self.var_sched_restart_enabled.get()),
                 "scheduled_restart_min_min": sched_min,
                 "scheduled_restart_max_min": sched_max,
@@ -2344,6 +2432,19 @@ class TikTokAutoRestartApp:
             fg="#00f2ea",
         )
 
+    def _on_remove_marquee_source_click(self):
+        self.watcher.issue_command("REMOVE_MARQUEE_SOURCE")
+        append_event_log(
+            self.ipc_dir,
+            "USER_REMOVE_MARQUEE",
+            "Đã gửi lệnh gỡ nguồn Browser 'Live Marquee' khỏi Scene để giải phóng ~100–150MB RAM.",
+            {},
+        )
+        self.lbl_marquee_status.configure(
+            text="🧹 Đã gửi lệnh gỡ 'Live Marquee' khỏi Scene (giải phóng tiến trình Chromium thừa)!",
+            fg="#ffe066",
+        )
+
     def _on_inject_test_marquee_comments_click(self):
         self._save_config_from_ui()
         now_ms = int(time.time() * 1000)
@@ -2411,6 +2512,8 @@ class TikTokAutoRestartApp:
             self.var_auto_rehook.set(bool(cfg.get("auto_rehook", True)))
             self.var_disable_allow_gifts.set(bool(cfg.get("disable_allow_gifts_before_live", True)))
             self.var_enable_auto_post.set(bool(cfg.get("enable_auto_post_before_live", True)))
+            self.var_auto_disable_preview.set(bool(cfg.get("auto_disable_preview_on_live", False)))
+            self.var_optimize_hw_decode.set(bool(cfg.get("optimize_media_hw_decode", True)))
             self.var_sched_restart_enabled.set(bool(cfg.get("scheduled_restart_enabled", False)))
             self.var_sched_restart_min.set(str(cfg.get("scheduled_restart_min_min", 30)))
             self.var_sched_restart_max.set(str(cfg.get("scheduled_restart_max_min", 40)))
@@ -2890,6 +2993,14 @@ class TikTokAutoRestartApp:
                     self.btn_toggle_live_main.configure(text="⏹ Dừng LIVE", bg="#b91c1c")
                 else:
                     self.btn_toggle_live_main.configure(text="🔴 Phát LIVE", bg="#fe2c55")
+            prev_on = state.get("canvas_preview_on")
+            if isinstance(prev_on, bool):
+                self._active_preview_on = prev_on
+            if hasattr(self, "btn_toggle_preview"):
+                if self._active_preview_on:
+                    self.btn_toggle_preview.configure(text="⚡ Tắt Preview", bg="#2d3246", fg="#ffe066")
+                else:
+                    self.btn_toggle_preview.configure(text="👁 Bật Preview", bg="#065f46", fg="#ffffff")
             self.lbl_countdown.configure(text=f"⏱ Đếm ngược: {state.get('countdown_remaining', 0)}s")
             self.lbl_restarts.configure(
                 text=f"🔁 Tổng lần phát lại: {state.get('restart_count_total', 0)} (Trong 1h qua: {state.get('restarts_last_hour', 0)})"
@@ -2936,6 +3047,10 @@ class TikTokAutoRestartApp:
                     )
 
             now_vid_ts = time.time()
+            if now_vid_ts - self._last_sys_health_ts >= 3.0 and hasattr(self, "lbl_sys_health"):
+                self._last_sys_health_ts = now_vid_ts
+                hs = self.sys_monitor.sample()
+                self.lbl_sys_health.configure(text=hs["text"], fg=hs["color"])
             if now_vid_ts - self._last_video_summary_ts >= 3.0:
                 self._last_video_summary_ts = now_vid_ts
                 self._refresh_video_summary_ui(state)

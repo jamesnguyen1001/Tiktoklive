@@ -32,6 +32,8 @@ def default_config() -> dict[str, Any]:
         "hide_floating_overlay": True,
         "disable_allow_gifts_before_live": True,
         "enable_auto_post_before_live": True,
+        "auto_disable_preview_on_live": False,
+        "optimize_media_hw_decode": True,
         "telegram_bot_token": "",
         "telegram_chat_id": "",
         "machine_name": os.environ.get("COMPUTERNAME", "PC-LIVE"),

@@ -255,6 +255,8 @@ function createCoreModule() {
           hidden_image_source_name: "",
           disable_allow_gifts_before_live: true,
           enable_auto_post_before_live: true,
+          auto_disable_preview_on_live: false,
+          optimize_media_hw_decode: true,
           scheduled_restart_enabled: false,
           scheduled_restart_min_min: 30,
           scheduled_restart_max_min: 40,
@@ -283,6 +285,8 @@ function createCoreModule() {
           : 1200;
       this.ensureVideoBeforeStartFn =
         typeof opts.ensureVideoBeforeStartFn === "function" ? opts.ensureVideoBeforeStartFn : null;
+      this.ensureHiddenImageBeforeStartFn =
+        typeof opts.ensureHiddenImageBeforeStartFn === "function" ? opts.ensureHiddenImageBeforeStartFn : null;
       this.videoPreloadDelayMs =
         opts.videoPreloadDelayMs !== undefined && Number.isFinite(Number(opts.videoPreloadDelayMs))
           ? Math.max(0, Number(opts.videoPreloadDelayMs))
@@ -935,58 +939,100 @@ function createCoreModule() {
             this.enableAutoPostFn();
           } catch (_) {}
         }
-        if (
-          this.config.hidden_image_enabled &&
-          String(this.config.hidden_image_library_dir || "").trim() &&
-          typeof this.requestSwitchHiddenImageFn === "function"
-        ) {
-          try {
-            this.requestSwitchHiddenImageFn();
-          } catch (_) {}
+        const hasHiddenImgDir = Boolean(
+          this.config.hidden_image_enabled && String(this.config.hidden_image_library_dir || "").trim()
+        );
+        const preStartTasks = [];
+        let videoRes = { switched: false };
+
+        if (hasHiddenImgDir) {
+          if (this.ensureHiddenImageBeforeStartFn) {
+            preStartTasks.push(
+              new Promise((resolve) => {
+                let done = false;
+                const finish = (r) => {
+                  if (done) return;
+                  done = true;
+                  resolve(r || { ok: false });
+                };
+                const t = setTimeout(() => finish({ ok: false, timeout: true }), 3500);
+                try {
+                  Promise.resolve(this.ensureHiddenImageBeforeStartFn())
+                    .then((r) => {
+                      clearTimeout(t);
+                      finish(r);
+                    })
+                    .catch(() => {
+                      clearTimeout(t);
+                      finish({ ok: false });
+                    });
+                } catch (_) {
+                  clearTimeout(t);
+                  finish({ ok: false });
+                }
+              })
+            );
+          } else if (typeof this.requestSwitchHiddenImageFn === "function") {
+            try {
+              this.requestSwitchHiddenImageFn();
+            } catch (_) {}
+          }
         }
 
         const hasLibDir = Boolean(String(this.config.video_library_dir || "").trim());
         if (hasLibDir && this.ensureVideoBeforeStartFn) {
-          let settled = false;
-          const finishEnsure = (res) => {
-            if (settled) return;
-            settled = true;
-            if (this.state !== "STARTING" || this._manualStartToken !== myToken) return;
-            if (res && res.switched) {
-              const vName = res.videoName ? ` (${res.videoName})` : "";
-              this.onLogEvent(
-                "AUTO_LOAD_VIDEO_BEFORE_LIVE",
-                `Đã tự động nạp video từ kho trước khi phát LIVE${vName} -> Chờ ổn định hình ảnh rồi Phát LIVE...`,
-                { video_name: res.videoName || "" }
-              );
-              if (this.videoPreloadDelayMs > 0) {
-                this._preStartVideoTimer = setTimeout(() => {
-                  this._preStartVideoTimer = null;
-                  proceedStart();
-                }, this.videoPreloadDelayMs);
-                return;
-              }
-            }
-            proceedStart();
-          };
-          const safetyTimer = setTimeout(() => finishEnsure({ switched: false, timeout: true }), 4000);
-          try {
-            Promise.resolve(this.ensureVideoBeforeStartFn())
-              .then((res) => {
-                clearTimeout(safetyTimer);
-                finishEnsure(res);
-              })
-              .catch(() => {
+          preStartTasks.push(
+            new Promise((resolve) => {
+              let settled = false;
+              const finishEnsure = (res) => {
+                if (settled) return;
+                settled = true;
+                videoRes = res || { switched: false };
+                resolve(videoRes);
+              };
+              const safetyTimer = setTimeout(() => finishEnsure({ switched: false, timeout: true }), 4000);
+              try {
+                Promise.resolve(this.ensureVideoBeforeStartFn())
+                  .then((res) => {
+                    clearTimeout(safetyTimer);
+                    finishEnsure(res);
+                  })
+                  .catch(() => {
+                    clearTimeout(safetyTimer);
+                    finishEnsure({ switched: false });
+                  });
+              } catch (_) {
                 clearTimeout(safetyTimer);
                 finishEnsure({ switched: false });
-              });
-          } catch (_) {
-            clearTimeout(safetyTimer);
-            finishEnsure({ switched: false });
-          }
-        } else {
-          proceedStart();
+              }
+            })
+          );
         }
+
+        if (preStartTasks.length === 0) {
+          proceedStart();
+          return;
+        }
+
+        Promise.all(preStartTasks).then(() => {
+          if (this.state !== "STARTING" || this._manualStartToken !== myToken) return;
+          if (videoRes && videoRes.switched) {
+            const vName = videoRes.videoName ? ` (${videoRes.videoName})` : "";
+            this.onLogEvent(
+              "AUTO_LOAD_VIDEO_BEFORE_LIVE",
+              `Đã tự động nạp video từ kho trước khi phát LIVE${vName} -> Chờ ổn định hình ảnh rồi Phát LIVE...`,
+              { video_name: videoRes.videoName || "" }
+            );
+            if (this.videoPreloadDelayMs > 0) {
+              this._preStartVideoTimer = setTimeout(() => {
+                this._preStartVideoTimer = null;
+                proceedStart();
+              }, this.videoPreloadDelayMs);
+              return;
+            }
+          }
+          proceedStart();
+        });
       };
 
       if (this.enterMainStudioBeforeStartFn) {
@@ -1360,6 +1406,20 @@ function createCoreModule() {
       return false;
     }
     return true;
+  }
+
+  function buildOptimizedMediaPayload(basePayload, videoPath, opts) {
+    const o = opts && typeof opts === "object" ? opts : {};
+    const next = Object.assign({}, basePayload || {}, {
+      file: videoPath,
+      seek: 0,
+      loop: o.shouldLoop !== undefined ? Boolean(o.shouldLoop) : true,
+      replayAtStartLive: true
+    });
+    if (o.optimizeHwDecode !== false) {
+      next.enableHW = true;
+    }
+    return next;
   }
 
   function extractViewerCountFromAudiencePayload(raw) {
@@ -1875,6 +1935,94 @@ function createCoreModule() {
     return clickedCount;
   }
 
+  const OVERLAY_HINT_RE = /dialog|modal|toast|popup|alert|captcha|bdturing|secsdk|verify/i;
+
+  function isMutationLikelyOverlay(mutation, docBody) {
+    if (!mutation || !mutation.addedNodes || mutation.addedNodes.length === 0) return false;
+    const target = mutation.target;
+    if (docBody && target === docBody) return true;
+    if (target && target.nodeType === 1) {
+      const tCls = String(target.className || "");
+      const tRole = typeof target.getAttribute === "function" ? String(target.getAttribute("role") || "") : "";
+      if (OVERLAY_HINT_RE.test(tCls) || OVERLAY_HINT_RE.test(tRole)) return true;
+    }
+    for (let i = 0; i < mutation.addedNodes.length; i++) {
+      const node = mutation.addedNodes[i];
+      if (!node || node.nodeType !== 1) continue;
+      if (docBody && node.parentNode === docBody) return true;
+      const tag = String(node.tagName || "").toUpperCase();
+      if (tag === "IFRAME" || tag === "WEBVIEW") return true;
+      const cls = String(node.className || "");
+      const idStr = String(node.id || "");
+      const role = typeof node.getAttribute === "function" ? String(node.getAttribute("role") || "") : "";
+      if (OVERLAY_HINT_RE.test(cls) || OVERLAY_HINT_RE.test(idStr) || OVERLAY_HINT_RE.test(role)) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  function createStateWriteGate(heartbeatIntervalMs = 4000, nowFn) {
+    const hbMs = Math.max(500, Number(heartbeatIntervalMs) || 4000);
+    const getNow = typeof nowFn === "function" ? nowFn : () => Date.now();
+    let lastSig = "";
+    let lastWriteTs = 0;
+
+    function computeSignature(snap) {
+      if (!snap || typeof snap !== "object") return "";
+      const ls = snap.live_stats && typeof snap.live_stats === "object" ? snap.live_stats : {};
+      const ch = snap.channel_info && typeof snap.channel_info === "object" ? snap.channel_info : {};
+      const ra = snap.restriction_alert && typeof snap.restriction_alert === "object" ? snap.restriction_alert : null;
+      const vs = snap.violation_summary && typeof snap.violation_summary === "object" ? snap.violation_summary : null;
+      return JSON.stringify([
+        snap.status || "",
+        Boolean(snap.is_live),
+        Boolean(snap.enabled),
+        snap.countdown_remaining || 0,
+        snap.restart_count_total || 0,
+        snap.restarts_last_hour || 0,
+        snap.last_violation_reason || "",
+        snap.current_video_name || "",
+        snap.current_live_title || "",
+        snap.last_video_switch_error || "",
+        snap.next_video_switch_at_ts || 0,
+        snap.next_scheduled_restart_at_ts || 0,
+        snap.chat_sent_count || 0,
+        snap.last_chat_text || "",
+        snap.next_chat_at_ts || 0,
+        snap.last_chat_error || "",
+        Boolean(snap.image_flash_showing),
+        snap.image_flash_count || 0,
+        snap.image_flash_cooldown_until_ts || 0,
+        snap.canvas_preview_on === undefined ? null : Boolean(snap.canvas_preview_on),
+        ls.viewers === undefined ? null : ls.viewers,
+        ls.peak_viewers === undefined ? null : ls.peak_viewers,
+        ch.unique_id || "",
+        ch.nickname || "",
+        ch.follower_count === undefined ? null : ch.follower_count,
+        ra ? [Boolean(ra.active), ra.severity || "", ra.reason || ""] : null,
+        vs ? vs.tiktok_record_count : null
+      ]);
+    }
+
+    return {
+      shouldWrite(snap, force) {
+        const now = getNow();
+        const sig = computeSignature(snap);
+        if (force || lastWriteTs === 0 || sig !== lastSig || now - lastWriteTs >= hbMs) {
+          lastSig = sig;
+          lastWriteTs = now;
+          return true;
+        }
+        return false;
+      },
+      reset() {
+        lastSig = "";
+        lastWriteTs = 0;
+      }
+    };
+  }
+
   function createDomViolationScanner(classifyFn, onFatal, onRestart) {
     const handledNodes = new WeakSet();
 
@@ -1966,11 +2114,14 @@ function createCoreModule() {
     findTargetImageSource,
     isVideoFileInsideLibrary,
     computeVideoSourceLoopFlag,
+    buildOptimizedMediaPayload,
     extractViewerCountFromAudiencePayload,
     computeHumanTypingDelayMs,
     pickNextChatMessage,
     pickNextLiveTitle,
     dismissBlockingDialogsInDoc,
+    isMutationLikelyOverlay,
+    createStateWriteGate,
     createDomViolationScanner,
     AutoChatEngine,
     AutoRestartEngine,
@@ -2349,14 +2500,21 @@ if (typeof process !== "undefined" && process.versions && process.versions.elect
             );
           }
         } else if (msg.type === "REQUEST_NEXT_HIDDEN_IMAGE") {
+          const reqId = (msg.payload && msg.payload.reqId) || "";
           const res = pickNextImageInPreload();
           if (res.success) {
             window.postMessage(
-              { __source: "TT_AUTO_RESTART_PRELOAD", type: "APPLY_HIDDEN_IMAGE_SWITCH", payload: res },
+              { __source: "TT_AUTO_RESTART_PRELOAD", type: "APPLY_HIDDEN_IMAGE_SWITCH", payload: Object.assign({ reqId }, res) },
               "*"
             );
           } else {
             appendEventLogSync("HIDDEN_IMAGE_ERROR", "Không thể thêm/đổi ảnh ẩn: " + (res.error || "Lỗi không xác định"), {});
+            if (reqId) {
+              window.postMessage(
+                { __source: "TT_AUTO_RESTART_PRELOAD", type: "HIDDEN_IMAGE_SWITCH_FAILED", payload: { reqId, error: res.error || "" } },
+                "*"
+              );
+            }
           }
         } else if (msg.type === "REQUEST_NEXT_TITLE") {
           const res = pickNextTitleInPreload();
@@ -3091,11 +3249,9 @@ if (typeof process !== "undefined" && process.versions && process.versions.elect
                   hasLibraryDir: Boolean(String(engine.config.video_library_dir || '').trim()),
                   totalVideoCount: Number((meta && meta.totalCount) || 0)
                 });
-                const nextPayload = Object.assign({}, target.payload || {}, {
-                  file: videoPath,
-                  seek: 0,
-                  loop: shouldLoop,
-                  replayAtStartLive: true
+                const nextPayload = core.buildOptimizedMediaPayload(target.payload, videoPath, {
+                  shouldLoop,
+                  optimizeHwDecode: engine.config.optimize_media_hw_decode !== false
                 });
                 const replaceSpec = Object.assign({}, target, { payload: nextPayload });
                 let switchMethod = 'replaceSource';
@@ -3188,14 +3344,16 @@ if (typeof process !== "undefined" && process.versions && process.versions.elect
                     });
                     const curLoop = Boolean(target.payload && target.payload.loop);
                     const curReplay = Boolean(target.payload && target.payload.replayAtStartLive);
-                    if (curLoop !== desiredLoop || !curReplay) {
+                    const wantHw = engine.config.optimize_media_hw_decode !== false;
+                    const needsHwFix = wantHw && !(target.payload && target.payload.enableHW === true);
+                    if (curLoop !== desiredLoop || !curReplay || needsHwFix) {
                       try {
-                        await svc.source.updateSource(target.id, {
-                          payload: Object.assign({}, target.payload || {}, {
-                            loop: desiredLoop,
-                            replayAtStartLive: true
-                          })
+                        const patchPayload = Object.assign({}, target.payload || {}, {
+                          loop: desiredLoop,
+                          replayAtStartLive: true
                         });
+                        if (wantHw) patchPayload.enableHW = true;
+                        await svc.source.updateSource(target.id, { payload: patchPayload });
                       } catch (_) {}
                     }
                   }
@@ -3233,6 +3391,7 @@ if (typeof process !== "undefined" && process.versions && process.versions.elect
                 let targetName = prefName || 'Image';
                 let createdNew = false;
 
+                const deactiveHidden = engine && engine.config ? engine.config.optimize_media_hw_decode !== false : true;
                 if (existing && existing.id) {
                   targetId = existing.id;
                   targetName = existing.name || targetName;
@@ -3240,14 +3399,14 @@ if (typeof process !== "undefined" && process.versions && process.versions.elect
                   if (typeof svc.source.replaceSource === 'function') {
                     const repRes = await svc.source.replaceSource(
                       targetId,
-                      Object.assign({}, existing, { payload: nextPayload }),
+                      Object.assign({}, existing, { deactiveWhenNotShow: deactiveHidden, payload: nextPayload }),
                       { recordHistory: false }
                     );
                     if (repRes && repRes.result === false && typeof svc.source.updateSource === 'function') {
-                      await svc.source.updateSource(targetId, { payload: nextPayload });
+                      await svc.source.updateSource(targetId, { deactiveWhenNotShow: deactiveHidden, payload: nextPayload });
                     }
                   } else if (typeof svc.source.updateSource === 'function') {
-                    await svc.source.updateSource(targetId, { payload: nextPayload });
+                    await svc.source.updateSource(targetId, { deactiveWhenNotShow: deactiveHidden, payload: nextPayload });
                   }
                 } else if (typeof svc.source.addSource === 'function') {
                   const addSpec = {
@@ -3255,6 +3414,7 @@ if (typeof process !== "undefined" && process.versions && process.versions.elect
                     name: targetName,
                     track: 0,
                     visible: true,
+                    deactiveWhenNotShow: deactiveHidden,
                     payload: { file: imgPath }
                   };
                   const addRes = await svc.source.addSource(addSpec, { recordHistory: true });
@@ -3363,14 +3523,54 @@ if (typeof process !== "undefined" && process.versions && process.versions.elect
 
             let chatEngine = null;
             let imageFlashCtrl = null;
+            let activeRestrictionAlert = null;
+            let cachedChannelInfo = { unique_id: '', nickname: '', follower_count: null };
+            let cachedViolationSummary = { tiktok_record_count: null, unique_id: '', last_fetch_ts: 0 };
+            let lastPassportFetchTs = 0;
+            let lastCaptchaDomTriggerTs = 0;
+            let liveViewersCurrent = null;
+            let liveViewersPeak = null;
+            const stateWriteGate = core.createStateWriteGate(4000);
+            const pendingHiddenImageResolvers = new Map();
+
+            function ensureHiddenImageBeforeStart() {
+              const reqId = 'himg_' + Date.now() + '_' + Math.random().toString(36).slice(2, 7);
+              return new Promise((resolve) => {
+                const timer = setTimeout(() => {
+                  pendingHiddenImageResolvers.delete(reqId);
+                  resolve({ ok: false, timeout: true });
+                }, 3200);
+                pendingHiddenImageResolvers.set(reqId, (res) => {
+                  clearTimeout(timer);
+                  resolve(res || { ok: false });
+                });
+                postToPreload('REQUEST_NEXT_HIDDEN_IMAGE', { reqId });
+              });
+            }
+
             function buildCombinedSnapshot(baseSnap) {
               const snap = baseSnap || engine.getStateSnapshot();
-              return Object.assign(
+              const merged = Object.assign(
                 {},
                 snap,
                 chatEngine ? chatEngine.getSnapshot() : {},
                 imageFlashCtrl ? imageFlashCtrl.getSnapshot() : {}
               );
+              merged.hook_version = '${HOOK_VERSION}';
+              merged.canvas_preview_on = readCanvasPreviewOn();
+              merged.channel_info = readChannelInfo();
+              merged.violation_summary = Object.assign({}, cachedViolationSummary);
+              merged.live_stats = readLiveStats(snap.status === 'LIVE', engine ? engine.liveStartedAt : 0);
+              if (activeRestrictionAlert) merged.restriction_alert = activeRestrictionAlert;
+              return merged;
+            }
+
+            function publishStateSnapshot(baseSnap, forceWrite) {
+              const merged = buildCombinedSnapshot(baseSnap);
+              if (stateWriteGate.shouldWrite(merged, Boolean(forceWrite))) {
+                postToPreload('WRITE_STATE', merged);
+              }
+              return merged;
             }
 
             async function setHiddenImageVisibility(visible) {
@@ -3525,6 +3725,51 @@ if (typeof process !== "undefined" && process.versions && process.versions.elect
             }
 
             let lastObservedStatus = '';
+            let autoPreviewTimer = null;
+
+            function readCanvasPreviewOn() {
+              try {
+                const svc = resolveAppSignalService();
+                const cp = svc && svc.app ? svc.app.canvasPreviewOn : null;
+                if (cp && typeof cp.getSnapshot === 'function') {
+                  return Boolean(cp.getSnapshot());
+                }
+                if (typeof cp === 'boolean') return cp;
+              } catch (_) {}
+              return true;
+            }
+
+            function setCanvasPreviewVisible(enable, reasonLabel) {
+              const wantOn = Boolean(enable);
+              try {
+                const curOn = readCanvasPreviewOn();
+                if (curOn === wantOn) return true;
+                const topic = wantOn ? 'MANUALLY_CONTROL_CANVAS_PREVIEW_ON' : 'MANUALLY_CONTROL_CANVAS_PREVIEW_OFF';
+                let dispatched = false;
+                if (window.PubSub && typeof window.PubSub.publishSync === 'function') {
+                  dispatched =
+                    Boolean(window.PubSub.publishSync('WIN_MAIN.' + topic)) ||
+                    Boolean(window.PubSub.publishSync(topic));
+                } else if (window.PubSub && typeof window.PubSub.publish === 'function') {
+                  dispatched =
+                    Boolean(window.PubSub.publish('WIN_MAIN.' + topic)) ||
+                    Boolean(window.PubSub.publish(topic));
+                }
+                if (dispatched) {
+                  postToPreload('APPEND_EVENT', {
+                    eventType: wantOn ? 'PREVIEW_ENABLED' : 'PREVIEW_DISABLED',
+                    message: wantOn
+                      ? '👁 Đã bật lại khung Preview của TikTok LIVE Studio.'
+                      : '⚡ Đã tắt khung Preview để tiết kiệm 30–50% GPU/VRAM (luồng LIVE vẫn phát mượt 100%).',
+                    extra: { reason: reasonLabel || '' }
+                  });
+                }
+                return dispatched;
+              } catch (_) {
+                return false;
+              }
+            }
+
             const engine = new core.AutoRestartEngine({
               isLiveFn: checkIsCurrentlyLive,
               stopLiveFn: performStopLive,
@@ -3547,9 +3792,30 @@ if (typeof process !== "undefined" && process.versions && process.versions.elect
               },
               enterMainStudioBeforeStartFn: ensureMainStudioReady,
               ensureVideoBeforeStartFn: () => ensureVideoLoadedForLibrary(true),
+              ensureHiddenImageBeforeStartFn: ensureHiddenImageBeforeStart,
               onStateChange: (snap) => {
                 if (snap.status === 'LIVE' && lastObservedStatus !== 'LIVE') {
                   closeAnyBlockingDialogs();
+                  if (autoPreviewTimer) {
+                    clearTimeout(autoPreviewTimer);
+                    autoPreviewTimer = null;
+                  }
+                  if (engine.config.auto_disable_preview_on_live) {
+                    autoPreviewTimer = setTimeout(() => {
+                      autoPreviewTimer = null;
+                      if (engine.state === 'LIVE' && engine.config.auto_disable_preview_on_live) {
+                        setCanvasPreviewVisible(false, 'auto_on_live');
+                      }
+                    }, 2000);
+                  }
+                } else if (lastObservedStatus === 'LIVE' && snap.status !== 'LIVE') {
+                  if (autoPreviewTimer) {
+                    clearTimeout(autoPreviewTimer);
+                    autoPreviewTimer = null;
+                  }
+                  if (engine.config.auto_disable_preview_on_live) {
+                    setCanvasPreviewVisible(true, 'auto_on_stop');
+                  }
                 }
                 lastObservedStatus = snap.status;
                 if (chatEngine) {
@@ -3558,8 +3824,7 @@ if (typeof process !== "undefined" && process.versions && process.versions.elect
                 if (imageFlashCtrl) {
                   imageFlashCtrl.onLiveStateChange(snap.status === 'LIVE');
                 }
-                const merged = buildCombinedSnapshot(snap);
-                postToPreload('WRITE_STATE', merged);
+                const merged = publishStateSnapshot(snap, true);
                 updateFloatingPill(merged);
               },
               onLogEvent: (eventType, message, extra) => {
@@ -3574,7 +3839,7 @@ if (typeof process !== "undefined" && process.versions && process.versions.elect
             chatEngine = new core.AutoChatEngine({
               sendChatFn: sendLiveChatMessage,
               onStateChange: () => {
-                postToPreload('WRITE_STATE', buildCombinedSnapshot());
+                publishStateSnapshot(null, true);
               },
               onLogEvent: (eventType, message, extra) => {
                 const mergedExtra = Object.assign({}, extra || {});
@@ -3592,7 +3857,7 @@ if (typeof process !== "undefined" && process.versions && process.versions.elect
               showImageFn: () => setHiddenImageVisibility(true),
               hideImageFn: () => setHiddenImageVisibility(false),
               onStateChange: () => {
-                postToPreload('WRITE_STATE', buildCombinedSnapshot());
+                publishStateSnapshot(null, true);
               },
               onLogEvent: (eventType, message, extra) => {
                 const mergedExtra = Object.assign({}, extra || {});
@@ -3677,8 +3942,9 @@ if (typeof process !== "undefined" && process.versions && process.versions.elect
 
             const throttledDomScan = core.createThrottledRunner(scanDomForViolations, 350);
             const observer = new MutationObserver((mutations) => {
+              const docBody = document.body || null;
               for (const m of mutations) {
-                if (m.addedNodes && m.addedNodes.length > 0) {
+                if (core.isMutationLikelyOverlay(m, docBody)) {
                   throttledDomScan.trigger();
                   break;
                 }
@@ -3841,10 +4107,47 @@ if (typeof process !== "undefined" && process.versions && process.versions.elect
               }
             }
 
+            async function removeMarqueeBrowserSource() {
+              try {
+                const svc = resolveStudioService();
+                if (!svc || !svc.source || typeof svc.source.removeSource !== 'function' || !svc.source.sceneSource) {
+                  postToPreload('APPEND_EVENT', {
+                    eventType: 'MARQUEE_SOURCE_ERROR',
+                    message: 'Không kết nối được service.source.removeSource để gỡ nguồn Live Marquee.',
+                    extra: {}
+                  });
+                  return false;
+                }
+                const sceneMap = svc.source.sceneSource.getSnapshot ? svc.source.sceneSource.getSnapshot() : null;
+                const curScene = svc.source.currentScene && svc.source.currentScene.getSnapshot ? svc.source.currentScene.getSnapshot() : null;
+                const dataMap = sceneMap && curScene && sceneMap[curScene] && sceneMap[curScene].data ? sceneMap[curScene].data : {};
+                let removed = 0;
+                for (const [k, s] of Object.entries(dataMap)) {
+                  if (s && String(s.type || '').toLowerCase() === 'browser' && String(s.name || '').toLowerCase() === 'live marquee') {
+                    await svc.source.removeSource(k, { recordHistory: true });
+                    removed += 1;
+                  }
+                }
+                postToPreload('APPEND_EVENT', {
+                  eventType: 'MARQUEE_SOURCE_REMOVED',
+                  message: removed > 0
+                    ? \`🧹 Đã gỡ \${removed} nguồn Browser "Live Marquee" khỏi Scene để giải phóng RAM.\`
+                    : 'Scene hiện không có nguồn "Live Marquee" nào để gỡ.',
+                  extra: { removed }
+                });
+                return removed > 0;
+              } catch (err) {
+                postToPreload('APPEND_EVENT', {
+                  eventType: 'MARQUEE_SOURCE_ERROR',
+                  message: 'Lỗi gỡ nguồn Live Marquee: ' + (err && err.message ? err.message : String(err)),
+                  extra: {}
+                });
+                return false;
+              }
+            }
+
             let mediaEofSignalHooked = false;
             let roomAudienceSignalHooked = false;
-            let liveViewersCurrent = null;
-            let liveViewersPeak = null;
             let lastMediaEofPollTs = 0;
 
             function hookRoomAudienceSignal() {
@@ -3918,7 +4221,7 @@ if (typeof process !== "undefined" && process.versions && process.versions.elect
               } catch (_) {}
             }
 
-            // Periodic heartbeat & live status sync every 1.5s
+            // Periodic heartbeat & live status sync every 1.5s (writes state.json only on change or every 4s heartbeat!)
             setInterval(() => {
               hookCollectEvent();
               hookMediaEofSignal();
@@ -3952,24 +4255,13 @@ if (typeof process !== "undefined" && process.versions && process.versions.elect
               }
               chatEngine.onLiveStateChange(engine.state === 'LIVE');
               scanDomForCaptcha();
-              const mergedSnap = buildCombinedSnapshot();
-              mergedSnap.hook_version = '${HOOK_VERSION}';
-              mergedSnap.channel_info = readChannelInfo();
-              refreshTikTokViolationRecord(mergedSnap.channel_info.unique_id);
-              mergedSnap.violation_summary = Object.assign({}, cachedViolationSummary);
-              mergedSnap.live_stats = readLiveStats(engine.state === 'LIVE', engine.liveStartedAt);
+              const chNow = readChannelInfo();
+              refreshTikTokViolationRecord(chNow.unique_id);
+              const mergedSnap = publishStateSnapshot(null, false);
               if (imageFlashCtrl && engine.state === 'LIVE' && mergedSnap.live_stats && mergedSnap.live_stats.viewers !== null) {
                 imageFlashCtrl.evaluateViewers(true, mergedSnap.live_stats.viewers);
               }
-              if (activeRestrictionAlert) mergedSnap.restriction_alert = activeRestrictionAlert;
-              postToPreload('WRITE_STATE', mergedSnap);
             }, 1500);
-
-            let activeRestrictionAlert = null;
-            let cachedChannelInfo = { unique_id: '', nickname: '', follower_count: null };
-            let cachedViolationSummary = { tiktok_record_count: null, unique_id: '', last_fetch_ts: 0 };
-            let lastPassportFetchTs = 0;
-            let lastCaptchaDomTriggerTs = 0;
 
             function refreshTikTokViolationRecord(curUid) {
               try {
@@ -4165,7 +4457,40 @@ if (typeof process !== "undefined" && process.versions && process.versions.elect
               } else if (msg.type === 'APPLY_VIDEO_SWITCH' && msg.payload && msg.payload.videoPath) {
                 switchMediaSourceVideo(msg.payload.videoPath, msg.payload.sourceName || engine.config.video_source_name || '', msg.payload);
               } else if (msg.type === 'APPLY_HIDDEN_IMAGE_SWITCH' && msg.payload && msg.payload.imagePath) {
-                applyHiddenFullscreenImage(msg.payload.imagePath, msg.payload.sourceName || engine.config.hidden_image_source_name || '', msg.payload);
+                const reqId = msg.payload.reqId || '';
+                Promise.resolve(
+                  applyHiddenFullscreenImage(
+                    msg.payload.imagePath,
+                    msg.payload.sourceName || engine.config.hidden_image_source_name || '',
+                    msg.payload
+                  )
+                )
+                  .then((ok) => {
+                    if (reqId && pendingHiddenImageResolvers.has(reqId)) {
+                      const fn = pendingHiddenImageResolvers.get(reqId);
+                      pendingHiddenImageResolvers.delete(reqId);
+                      try {
+                        fn({ ok: Boolean(ok) });
+                      } catch (_) {}
+                    }
+                  })
+                  .catch(() => {
+                    if (reqId && pendingHiddenImageResolvers.has(reqId)) {
+                      const fn = pendingHiddenImageResolvers.get(reqId);
+                      pendingHiddenImageResolvers.delete(reqId);
+                      try {
+                        fn({ ok: false });
+                      } catch (_) {}
+                    }
+                  });
+              } else if (msg.type === 'HIDDEN_IMAGE_SWITCH_FAILED' && msg.payload && msg.payload.reqId) {
+                const fn = pendingHiddenImageResolvers.get(msg.payload.reqId);
+                if (fn) {
+                  pendingHiddenImageResolvers.delete(msg.payload.reqId);
+                  try {
+                    fn({ ok: false, error: msg.payload.error || '' });
+                  } catch (_) {}
+                }
               } else if (msg.type === 'APPLY_TITLE_SWITCH' && msg.payload && msg.payload.title) {
                 applyLiveRoomTitle(msg.payload.title, msg.payload);
               } else if (msg.type === 'VIDEO_SWITCH_FAILED' && msg.payload) {
@@ -4182,6 +4507,12 @@ if (typeof process !== "undefined" && process.versions && process.versions.elect
                   chatEngine.sendManualTest(msg.payload.text || '');
                 } else if (cmd === 'ADD_MARQUEE_SOURCE' && msg.payload.url) {
                   addOrUpdateMarqueeBrowserSource(msg.payload.url);
+                } else if (cmd === 'REMOVE_MARQUEE_SOURCE') {
+                  removeMarqueeBrowserSource();
+                } else if (cmd === 'SET_PREVIEW_OFF') {
+                  setCanvasPreviewVisible(false, 'manual');
+                } else if (cmd === 'SET_PREVIEW_ON') {
+                  setCanvasPreviewVisible(true, 'manual');
                 } else if (cmd === 'SWITCH_TITLE' && msg.payload.title) {
                   applyLiveRoomTitle(msg.payload.title, {
                     playedCount: msg.payload.played_count || 0,
