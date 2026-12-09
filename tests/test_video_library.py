@@ -105,6 +105,12 @@ class TestVideoLibrary(unittest.TestCase):
         self.assertIn("Đổi Video Ngay", gui_src)
         self.assertIn("video_periodic_switch_enabled", gui_src)
         self.assertIn("video_periodic_interval_min", gui_src)
+        self.assertIn("video_switch_on_end_enabled", gui_src)
+
+    def test_default_config_has_video_switch_on_end_enabled(self):
+        cfg = default_config()
+        self.assertIn("video_switch_on_end_enabled", cfg)
+        self.assertIs(cfg["video_switch_on_end_enabled"], True)
 
 
 if __name__ == "__main__":

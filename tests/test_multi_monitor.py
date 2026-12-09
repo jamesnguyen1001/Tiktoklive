@@ -238,6 +238,84 @@ class TestMultiMonitor(unittest.TestCase):
         self.assertIn("def start_live_or_launch(", mp_src)
         self.assertIn("start_live_or_launch(", gui_src)
 
+    def test_selecting_new_video_folder_auto_loads_video_when_running(self):
+        from core.video_library import pick_next_video
+
+        with tempfile.TemporaryDirectory() as td:
+            vdir = Path(td) / "new_videos"
+            vdir.mkdir()
+            (vdir / "clip_a.mp4").write_bytes(b"fake_mp4")
+            vstate = Path(td) / "video_state.json"
+
+            res = pick_next_video(str(vdir), vstate)
+            self.assertTrue(res["success"])
+            self.assertEqual(res["video_name"], "clip_a.mp4")
+
+        repo = Path(__file__).resolve().parent.parent
+        mp_src = (repo / "core" / "multi_profile_ui.py").read_text(encoding="utf-8")
+        gui_src = (repo / "tiktok_auto_restart.py").read_text(encoding="utf-8")
+
+        # _choose_video_library_dir must auto-dispatch SWITCH_VIDEO when active profile is running
+        cv_start = gui_src.index("def _choose_video_library_dir(")
+        cv_end = gui_src.index("def _on_switch_video_now_click(", cv_start)
+        cv_body = gui_src[cv_start:cv_end]
+        self.assertIn("_auto_load_video_for_current_library", cv_body)
+
+        # _apply_video_dir_to_profile in multi_profile_ui.py must also auto-dispatch SWITCH_VIDEO if running
+        ap_start = mp_src.index("def _apply_video_dir_to_profile(")
+        ap_end = mp_src.index("def _add_profile(", ap_start)
+        ap_body = mp_src[ap_start:ap_end]
+        self.assertIn("SWITCH_VIDEO", ap_body)
+
+    def test_realtime_viewer_formatting_and_ui_wiring(self):
+        from core.multi_profile_ui import format_profile_metrics_lines
+
+        # LIVE with realtime viewers, peak, follower goal, and likes
+        r1_left, r1_right, r2_text, r2_color = format_profile_metrics_lines(
+            uid="health.wth.panache",
+            ar_status="LIVE",
+            restart_count=2,
+            live_stats={"duration": "00:15:52", "viewers": 128, "peak_viewers": 240},
+            follower_count=2600,
+            heart_count=135,
+            follower_goal_enabled=True,
+            follower_goal_target=11000,
+        )
+        self.assertEqual(r1_left, "📺 @health.wth.panache")
+        self.assertIn("LIVE", r1_right)
+        self.assertIn("Lần 2", r1_right)
+        self.assertIn("00:15:52", r1_right)
+        self.assertIn("👁 128", r2_text)
+        self.assertIn("Đỉnh: 240", r2_text)
+        self.assertIn("2.6K", r2_text)
+        self.assertIn("11K", r2_text)
+        self.assertIn("135", r2_text)
+        self.assertEqual(r2_color, "#00f2ea")
+
+        # IDLE omits viewer count
+        r1_left_i, r1_right_i, r2_text_i, _ = format_profile_metrics_lines(
+            uid="demo",
+            ar_status="IDLE",
+            restart_count=0,
+            live_stats={"duration": "--:--:--", "viewers": None, "peak_viewers": None},
+            follower_count=500,
+            heart_count=20,
+            follower_goal_enabled=False,
+            follower_goal_target=1000,
+        )
+        self.assertEqual(r1_left_i, "📺 @demo")
+        self.assertEqual(r1_right_i, "IDLE • Lần 0")
+        self.assertNotIn("👁", r2_text_i)
+        self.assertIn("500", r2_text_i)
+
+        # Verify UI wiring in both multi_profile_ui.py and tiktok_auto_restart.py
+        repo = Path(__file__).resolve().parent.parent
+        mp_src = (repo / "core" / "multi_profile_ui.py").read_text(encoding="utf-8")
+        gui_src = (repo / "tiktok_auto_restart.py").read_text(encoding="utf-8")
+        self.assertIn("lbl_metrics", mp_src)
+        self.assertIn("lbl_list_title", mp_src)
+        self.assertIn("lbl_live_viewers", gui_src)
+
 
 if __name__ == "__main__":
     unittest.main()

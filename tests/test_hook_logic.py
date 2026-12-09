@@ -1068,11 +1068,11 @@ class TestHookLogic(unittest.TestCase):
         assert(bodyEnd > bodyStart, 'Could not locate end of mainWorldScript');
         let mainWorldBody = src.slice(bodyStart, bodyEnd);
         mainWorldBody = mainWorldBody
-          .replace('${createCoreModule.toString()}', coreMatch[0])
-          .replace('${HOOK_VERSION}', isolatedCore.HOOK_VERSION)
           .replace(/\\`/g, '`')
           .replace(/\\\$\{/g, '${')
-          .replace(/\\\\/g, '\\');
+          .replace(/\\\\/g, '\\')
+          .replace('${createCoreModule.toString()}', () => coreMatch[0])
+          .replace('${HOOK_VERSION}', isolatedCore.HOOK_VERSION);
 
         const posted = [];
         const messageListeners = [];
@@ -1286,6 +1286,1083 @@ class TestHookLogic(unittest.TestCase):
         )
         self.assertEqual(res.returncode, 0, msg=res.stdout + "\n" + res.stderr)
         self.assertIn("MANUAL_START_STOP_LIVE_OK", res.stdout)
+
+    def test_is_video_file_inside_library_and_manual_start_preloads_video(self):
+        hook_js = Path(__file__).resolve().parent.parent / "hook" / "auto_restart_hook.js"
+        script = r"""
+        const assert = require('assert');
+        const fs = require('fs');
+        const core = require(process.argv[1]);
+
+        // 1. Pure path helper tests
+        assert.strictEqual(typeof core.isVideoFileInsideLibrary, 'function', 'Expected isVideoFileInsideLibrary export');
+        assert.strictEqual(core.isVideoFileInsideLibrary('', 'D:\\videos\\new_folder'), false);
+        assert.strictEqual(core.isVideoFileInsideLibrary('D:\\videos\\old_folder\\a.mp4', 'D:\\videos\\new_folder'), false);
+        assert.strictEqual(core.isVideoFileInsideLibrary('D:\\videos\\new_folder2\\a.mp4', 'D:\\videos\\new_folder'), false);
+        assert.strictEqual(core.isVideoFileInsideLibrary('D:\\videos\\new_folder\\a.mp4', 'D:\\videos\\new_folder'), true);
+        assert.strictEqual(core.isVideoFileInsideLibrary('d:/videos/NEW_FOLDER/sub/clip.mp4', 'D:\\videos\\new_folder\\'), true);
+        assert.strictEqual(core.isVideoFileInsideLibrary('anything.mp4', ''), true);
+
+        // 2. AutoRestartEngine.manualStartLive() preloads video before calling startLiveFn when library is set
+        async function runEngineChecks() {
+          const order = [];
+          let live = false;
+          const engine = new core.AutoRestartEngine({
+            config: {
+              enabled: true,
+              video_library_dir: 'D:\\videos\\new_folder'
+            },
+            videoPreloadDelayMs: 60,
+            isLiveFn: () => live,
+            ensureVideoBeforeStartFn: async () => {
+              order.push('ensure_start');
+              await new Promise((r) => setTimeout(r, 20));
+              order.push('ensure_switched');
+              return { switched: true, videoName: 'clip1.mp4' };
+            },
+            startLiveFn: () => {
+              order.push('start_live');
+              live = true;
+            },
+            stopLiveFn: () => { live = false; },
+            onStateChange: () => {},
+            onLogEvent: () => {}
+          });
+
+          const ok = engine.manualStartLive();
+          assert.strictEqual(ok, true);
+          assert.strictEqual(engine.state, 'STARTING');
+          // Must NOT have called startLiveFn synchronously before ensure completes
+          assert.deepStrictEqual(order, ['ensure_start']);
+
+          await new Promise((r) => setTimeout(r, 150));
+          assert.deepStrictEqual(order, ['ensure_start', 'ensure_switched', 'start_live']);
+          engine.syncLiveStatus(true);
+          engine.manualStopLive();
+
+          // 3. When user cancels/stops during pre-start video delay, startLiveFn MUST NOT fire
+          let cancelledStartCalls = 0;
+          const engine2 = new core.AutoRestartEngine({
+            config: { enabled: true, video_library_dir: 'D:\\videos\\new_folder' },
+            videoPreloadDelayMs: 120,
+            isLiveFn: () => false,
+            ensureVideoBeforeStartFn: async () => ({ switched: true, videoName: 'clip2.mp4' }),
+            startLiveFn: () => { cancelledStartCalls += 1; },
+            stopLiveFn: () => {},
+            onStateChange: () => {},
+            onLogEvent: () => {}
+          });
+          engine2.manualStartLive();
+          await new Promise((r) => setTimeout(r, 30));
+          engine2.manualStopLive();
+          await new Promise((r) => setTimeout(r, 140));
+          assert.strictEqual(cancelledStartCalls, 0, 'startLiveFn must not run after manualStopLive during settle delay');
+
+          // 4. When current video is ALREADY valid (switched: false), startLiveFn fires immediately without settle delay
+          let fastStartTs = 0;
+          const t0 = Date.now();
+          const engine3 = new core.AutoRestartEngine({
+            config: { enabled: true, video_library_dir: 'D:\\videos\\new_folder' },
+            videoPreloadDelayMs: 500,
+            isLiveFn: () => false,
+            ensureVideoBeforeStartFn: async () => ({ switched: false, alreadyValid: true }),
+            startLiveFn: () => { fastStartTs = Date.now(); },
+            stopLiveFn: () => {},
+            onStateChange: () => {},
+            onLogEvent: () => {}
+          });
+          engine3.manualStartLive();
+          await new Promise((r) => setTimeout(r, 40));
+          assert(fastStartTs > 0 && fastStartTs - t0 < 250, 'Expected fast start when video already valid');
+          engine3.manualStopLive();
+
+          // 5. Verify Preload & Main World wiring for ENSURE_VIDEO_FOR_LIBRARY exists in hook JS
+          const src = fs.readFileSync(process.argv[1], 'utf8');
+          assert(src.includes('ENSURE_VIDEO_FOR_LIBRARY'), 'Missing ENSURE_VIDEO_FOR_LIBRARY IPC message');
+          assert(src.includes('ENSURE_VIDEO_RESULT'), 'Missing ENSURE_VIDEO_RESULT IPC response');
+          console.log('AUTO_LOAD_VIDEO_BEFORE_LIVE_OK');
+        }
+
+        runEngineChecks().catch((err) => {
+          console.error(err);
+          process.exit(1);
+        });
+        """
+        res = subprocess.run(
+            ["node", "-e", script, str(hook_js)],
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            check=False,
+        )
+        self.assertEqual(res.returncode, 0, msg=res.stdout + "\n" + res.stderr)
+        self.assertIn("AUTO_LOAD_VIDEO_BEFORE_LIVE_OK", res.stdout)
+
+    def test_manual_start_auto_exits_launch_page_to_main_studio_before_live(self):
+        hook_js = Path(__file__).resolve().parent.parent / "hook" / "auto_restart_hook.js"
+        script = r"""
+        const assert = require('assert');
+        const fs = require('fs');
+        const vm = require('vm');
+        const core = require(process.argv[1]);
+
+        async function runTests() {
+          // 1. Engine ordering: enterMainStudioBeforeStartFn -> pre-live settings -> ensureVideoBeforeStartFn -> startLiveFn
+          const order = [];
+          let live = false;
+          const engine = new core.AutoRestartEngine({
+            config: {
+              enabled: true,
+              video_library_dir: 'D:\\videos\\new_folder',
+              disable_allow_gifts_before_live: true,
+              enable_auto_post_before_live: true
+            },
+            videoPreloadDelayMs: 20,
+            isLiveFn: () => live,
+            enterMainStudioBeforeStartFn: async () => {
+              order.push('enter_main_start');
+              await new Promise((r) => setTimeout(r, 20));
+              order.push('enter_main_done');
+              return { ok: true, entered: true };
+            },
+            disableAllowGiftsFn: () => { order.push('disable_gifts'); },
+            enableAutoPostFn: () => { order.push('enable_auto_post'); },
+            ensureVideoBeforeStartFn: async () => {
+              order.push('ensure_video');
+              return { switched: true, videoName: 'v1.mp4' };
+            },
+            startLiveFn: () => {
+              order.push('start_live');
+              live = true;
+            },
+            stopLiveFn: () => { live = false; },
+            onStateChange: () => {},
+            onLogEvent: () => {}
+          });
+
+          assert.strictEqual(engine.manualStartLive(), true);
+          assert.deepStrictEqual(order, ['enter_main_start']);
+          await new Promise((r) => setTimeout(r, 120));
+          assert.deepStrictEqual(order, [
+            'enter_main_start',
+            'enter_main_done',
+            'disable_gifts',
+            'enable_auto_post',
+            'ensure_video',
+            'start_live'
+          ]);
+          engine.manualStopLive();
+
+          // 2. If blocked by LOGIN page, abort back to IDLE and NEVER start LIVE
+          let loginStartCalls = 0;
+          const loginEvents = [];
+          const engineLogin = new core.AutoRestartEngine({
+            config: { enabled: true },
+            isLiveFn: () => false,
+            enterMainStudioBeforeStartFn: async () => ({ ok: false, blocked: 'LOGIN', reason: 'Chưa đăng nhập TikTok' }),
+            startLiveFn: () => { loginStartCalls += 1; },
+            stopLiveFn: () => {},
+            onStateChange: () => {},
+            onLogEvent: (t, m) => loginEvents.push({ t, m })
+          });
+          engineLogin.manualStartLive();
+          await new Promise((r) => setTimeout(r, 40));
+          assert.strictEqual(loginStartCalls, 0);
+          assert.strictEqual(engineLogin.state, 'IDLE');
+          assert(loginEvents.some((e) => e.t === 'START_LIVE_BLOCKED_LOGIN'));
+
+          // 3. Cancel during enterMainStudioBeforeStartFn aborts everything cleanly
+          let abortedStartCalls = 0;
+          let abortedEnsureCalls = 0;
+          const engineCancel = new core.AutoRestartEngine({
+            config: { enabled: true, video_library_dir: 'D:\\videos' },
+            isLiveFn: () => false,
+            enterMainStudioBeforeStartFn: async () => {
+              await new Promise((r) => setTimeout(r, 60));
+              return { ok: true, entered: true };
+            },
+            ensureVideoBeforeStartFn: async () => { abortedEnsureCalls += 1; return { switched: false }; },
+            startLiveFn: () => { abortedStartCalls += 1; },
+            stopLiveFn: () => {},
+            onStateChange: () => {},
+            onLogEvent: () => {}
+          });
+          engineCancel.manualStartLive();
+          await new Promise((r) => setTimeout(r, 15));
+          engineCancel.manualStopLive();
+          await new Promise((r) => setTimeout(r, 90));
+          assert.strictEqual(abortedEnsureCalls, 0);
+          assert.strictEqual(abortedStartCalls, 0);
+
+          // 4. Isolated Main-World VM E2E: WIN_MAIN boots in LAUNCH mode -> START_LIVE publishes
+          //    'intl.ttls.launch.goLiveButtonClick', waits for MAIN + main-start-live-button, then publishes MAIN_PROCESS.START_STREAM!
+          const src = fs.readFileSync(process.argv[1], 'utf8');
+          assert(src.includes('intl.ttls.launch.goLiveButtonClick'), 'Hook must publish TikTok launch signal');
+          assert(src.includes('mainPageMode'), 'Hook must check svc.app.mainPageMode');
+
+          const coreMatch = src.match(/function createCoreModule\(\)\s*\{[\s\S]*?\n\}/);
+          const sIdx = src.indexOf('const mainWorldScript = `');
+          const bodyStart = sIdx + 'const mainWorldScript = `'.length;
+          const bodyEnd = src.lastIndexOf('`;');
+          const mainWorldBody = src.slice(bodyStart, bodyEnd)
+            .replace(/\\`/g, '`')
+            .replace(/\\\$\{/g, '${')
+            .replace(/\\\\/g, '\\')
+            .replace('${createCoreModule.toString()}', () => coreMatch[0])
+            .replace('${HOOK_VERSION}', core.HOOK_VERSION);
+
+          let pageMode = 'LAUNCH';
+          let mainStartBtnMounted = false;
+          const pubSignals = [];
+          const pubSubCalls = [];
+          const messageListeners = [];
+
+          const mockSvc = {
+            app: {
+              mainPageMode: {
+                get: async () => pageMode,
+                getSnapshot: () => pageMode
+              },
+              waitForRealMainPage: async () => {
+                await new Promise((r) => setTimeout(r, 20));
+                return pageMode === 'MAIN' ? 'ok' : 'timeout';
+              }
+            },
+            signal: {
+              pub: (sig) => {
+                pubSignals.push(sig);
+                if (sig === 'intl.ttls.launch.goLiveButtonClick') {
+                  setTimeout(() => {
+                    pageMode = 'MAIN';
+                    setTimeout(() => { mainStartBtnMounted = true; }, 25);
+                  }, 15);
+                }
+              }
+            },
+            source: {
+              sceneSource: { getSnapshot: () => ({}) },
+              currentScene: { getSnapshot: () => 's1' },
+              updateSource: async () => ({ result: true })
+            },
+            room: { isBanned: { getSnapshot: () => false } },
+            user: { anchorInfo: { getSnapshot: () => ({ display_id: 'test_host' }) } }
+          };
+
+          const ctx = vm.createContext({
+            console, Date, Math, JSON, String, Number, Boolean, Array, Object, Set, Map, WeakSet, RegExp, Promise, Error, Function,
+            encodeURIComponent,
+            setInterval: () => 1,
+            clearInterval: () => {},
+            setTimeout,
+            clearTimeout,
+            location: { href: 'file:///C:/Program%20Files/TikTok%20LIVE%20Studio/1.41.2/resources/app/html/main/index.html' },
+            document: {
+              body: { appendChild: () => {} },
+              getElementById: () => null,
+              createElement: () => ({ style: {}, addEventListener: () => {} }),
+              querySelector: (sel) => {
+                if (sel === '[data-testid="main-start-live-button"]' && mainStartBtnMounted) {
+                  return { disabled: false, click: () => {} };
+                }
+                return null;
+              },
+              querySelectorAll: () => []
+            },
+            MutationObserver: class { observe() {} disconnect() {} },
+            PubSub: {
+              publishSync: (topic) => {
+                pubSubCalls.push(topic);
+                return true;
+              }
+            },
+            service: mockSvc,
+            window: null,
+            globalThis: null
+          });
+          ctx.window = ctx;
+          ctx.globalThis = ctx;
+          ctx.postMessage = () => {};
+          ctx.addEventListener = (ev, fn) => { if (ev === 'message') messageListeners.push(fn); };
+
+          vm.runInContext(mainWorldBody, ctx);
+          ctx.__TT_AUTO_RESTART_ENGINE__.mainStudioSettleMs = 20;
+
+          // Dispatch START_LIVE while Studio is still on LAUNCH screen!
+          for (const fn of messageListeners) {
+            fn({ data: { __source: 'TT_AUTO_RESTART_PRELOAD', type: 'EXEC_COMMAND', payload: { cmd: 'START_LIVE' } } });
+          }
+
+          await new Promise((r) => setTimeout(r, 400));
+          assert(pubSignals.includes('intl.ttls.launch.goLiveButtonClick'), 'Expected launch goLiveButtonClick signal');
+          assert.strictEqual(pageMode, 'MAIN', 'Expected pageMode to transition to MAIN');
+          assert(pubSubCalls.includes('MAIN_PROCESS.START_STREAM'), 'Expected MAIN_PROCESS.START_STREAM after entering MAIN');
+          ctx.__TT_AUTO_RESTART_ENGINE__.manualStopLive();
+          console.log('LAUNCH_TO_MAIN_AUTO_LIVE_OK');
+          process.exit(0);
+        }
+
+        runTests().catch((err) => {
+          console.error(err);
+          process.exit(1);
+        });
+        """
+        res = subprocess.run(
+            ["node", "-e", script, str(hook_js)],
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            check=False,
+        )
+        self.assertEqual(res.returncode, 0, msg=res.stdout + "\n" + res.stderr)
+        self.assertIn("LAUNCH_TO_MAIN_AUTO_LIVE_OK", res.stdout)
+
+    def test_video_eof_auto_switch_and_smart_loop_flag(self):
+        hook_js = Path(__file__).resolve().parent.parent / "hook" / "auto_restart_hook.js"
+        script = r"""
+        const assert = require('assert');
+        const fs = require('fs');
+        const vm = require('vm');
+        const core = require(process.argv[1]);
+
+        async function runTests() {
+          // 1. Pure smart-loop helper
+          assert.strictEqual(typeof core.computeVideoSourceLoopFlag, 'function', 'Expected computeVideoSourceLoopFlag export');
+          // >= 2 videos + switchOnEndEnabled + library -> loop: false so FAV_PLAY_EOF fires
+          assert.strictEqual(
+            core.computeVideoSourceLoopFlag({ switchOnEndEnabled: true, hasLibraryDir: true, totalVideoCount: 3 }),
+            false
+          );
+          // 1 video only -> loop: true so it never freezes
+          assert.strictEqual(
+            core.computeVideoSourceLoopFlag({ switchOnEndEnabled: true, hasLibraryDir: true, totalVideoCount: 1 }),
+            true
+          );
+          // switchOnEndEnabled disabled -> loop: true
+          assert.strictEqual(
+            core.computeVideoSourceLoopFlag({ switchOnEndEnabled: false, hasLibraryDir: true, totalVideoCount: 5 }),
+            true
+          );
+          // no library dir -> loop: true
+          assert.strictEqual(
+            core.computeVideoSourceLoopFlag({ switchOnEndEnabled: true, hasLibraryDir: false, totalVideoCount: 0 }),
+            true
+          );
+
+          // 2. Engine handleVideoEnded: only switches when LIVE, enabled, has library, and debounced
+          let switchCalls = 0;
+          const events = [];
+          let live = false;
+          const engine = new core.AutoRestartEngine({
+            config: {
+              enabled: true,
+              video_library_dir: 'D:\\videos\\pool',
+              video_switch_on_end_enabled: true,
+              video_periodic_switch_enabled: true,
+              video_periodic_interval_min: 30
+            },
+            eofDebounceMs: 60,
+            isLiveFn: () => live,
+            requestSwitchVideoFn: () => { switchCalls += 1; },
+            onLogEvent: (t, m) => events.push({ t, m }),
+            onStateChange: () => {}
+          });
+
+          // While IDLE -> must NOT switch on EOF
+          assert.strictEqual(engine.handleVideoEnded('vid_1'), false);
+          assert.strictEqual(switchCalls, 0);
+
+          // Go LIVE -> EOF triggers switch immediately
+          live = true;
+          engine.syncLiveStatus(true);
+          assert.strictEqual(engine.handleVideoEnded('vid_1'), true);
+          assert.strictEqual(switchCalls, 1);
+          assert(events.some((e) => e.t === 'VIDEO_EOF_SWITCH'));
+
+          // Immediate duplicate EOF within debounce window -> ignored
+          assert.strictEqual(engine.handleVideoEnded('vid_1'), false);
+          assert.strictEqual(switchCalls, 1);
+
+          // After debounce window -> triggers next switch
+          await new Promise((r) => setTimeout(r, 80));
+          assert.strictEqual(engine.handleVideoEnded('vid_1'), true);
+          assert.strictEqual(switchCalls, 2);
+
+          // Disabled -> ignored
+          engine.updateConfig({ video_switch_on_end_enabled: false });
+          await new Promise((r) => setTimeout(r, 80));
+          assert.strictEqual(engine.handleVideoEnded('vid_1'), false);
+          assert.strictEqual(switchCalls, 2);
+          engine.manualStopLive();
+
+          // 3. Isolated Main-World VM E2E:
+          //    - SWITCH_VIDEO with total_count=3 sets loop: false & replayAtStartLive: true
+          //    - SWITCH_VIDEO with total_count=1 sets loop: true & replayAtStartLive: true
+          //    - FAV_PLAY_EOF for target vid_1 while LIVE posts REQUEST_NEXT_VIDEO (and ignores other source ids!)
+          const src = fs.readFileSync(process.argv[1], 'utf8');
+          assert(src.includes('FAV_PLAY_EOF'), 'Hook must subscribe to FAV_PLAY_EOF');
+
+          const coreMatch = src.match(/function createCoreModule\(\)\s*\{[\s\S]*?\n\}/);
+          const sIdx = src.indexOf('const mainWorldScript = `');
+          const bodyStart = sIdx + 'const mainWorldScript = `'.length;
+          const bodyEnd = src.lastIndexOf('`;');
+          const mainWorldBody = src.slice(bodyStart, bodyEnd)
+            .replace(/\\`/g, '`')
+            .replace(/\\\$\{/g, '${')
+            .replace(/\\\\/g, '\\')
+            .replace('${createCoreModule.toString()}', () => coreMatch[0])
+            .replace('${HOOK_VERSION}', core.HOOK_VERSION);
+
+          const signalHandlers = {};
+          const replacedSpecs = [];
+          const posted = [];
+          const messageListeners = [];
+          const intervals = [];
+
+          const mockSvc = {
+            app: { mainPageMode: { get: async () => 'MAIN', getSnapshot: () => 'MAIN' } },
+            signal: {
+              sub: (name, fn) => { signalHandlers[name] = fn; return () => {}; },
+              pub: () => {}
+            },
+            source: {
+              sceneSource: {
+                getSnapshot: () => ({
+                  scene_1: {
+                    data: {
+                      vid_1: { id: 'vid_1', name: 'Video', type: 'media', payload: { file: 'D:\\videos\\a.mp4', seek: 0, loop: false } }
+                    }
+                  }
+                })
+              },
+              currentScene: { getSnapshot: () => 'scene_1' },
+              updateSource: async () => ({ result: true }),
+              replaceSource: async (id, spec) => { replacedSpecs.push({ id, spec }); return { result: true }; }
+            },
+            room: { isBanned: { getSnapshot: () => false } },
+            user: { anchorInfo: { getSnapshot: () => ({ display_id: 'eof_host' }) } }
+          };
+
+          const ctx = vm.createContext({
+            console, Date, Math, JSON, String, Number, Boolean, Array, Object, Set, Map, WeakSet, RegExp, Promise, Error, Function,
+            encodeURIComponent,
+            setInterval: (fn, ms) => { intervals.push({ fn, ms }); return intervals.length; },
+            clearInterval: () => {},
+            setTimeout: () => 1,
+            clearTimeout: () => {},
+            location: { href: 'file:///C:/Program%20Files/TikTok%20LIVE%20Studio/1.41.2/resources/app/html/main/index.html' },
+            document: {
+              body: { appendChild: () => {} },
+              getElementById: () => null,
+              createElement: () => ({ style: {}, addEventListener: () => {} }),
+              querySelector: (sel) => (sel === '[class*="living-"]' ? {} : null),
+              querySelectorAll: () => []
+            },
+            MutationObserver: class { observe() {} disconnect() {} },
+            service: mockSvc,
+            window: null,
+            globalThis: null
+          });
+          ctx.window = ctx;
+          ctx.globalThis = ctx;
+          ctx.postMessage = (msg) => { posted.push(msg); };
+          ctx.addEventListener = (ev, fn) => { if (ev === 'message') messageListeners.push(fn); };
+
+          vm.runInContext(mainWorldBody, ctx);
+
+          // Sync config with library + switch_on_end enabled, then tick heartbeat to enter LIVE & hook FAV_PLAY_EOF
+          for (const fn of messageListeners) {
+            fn({ data: { __source: 'TT_AUTO_RESTART_PRELOAD', type: 'SYNC_CONFIG', payload: { video_library_dir: 'D:\\videos', video_switch_on_end_enabled: true } } });
+          }
+          for (const it of intervals) it.fn();
+
+          // Switch with 3 videos -> loop must be false
+          for (const fn of messageListeners) {
+            fn({ data: { __source: 'TT_AUTO_RESTART_PRELOAD', type: 'EXEC_COMMAND', payload: { cmd: 'SWITCH_VIDEO', video_path: 'D:\\videos\\b.mp4', video_name: 'b.mp4', played_count: 1, total_count: 3 } } });
+          }
+          await new Promise((r) => setTimeout(r, 20));
+          assert.strictEqual(replacedSpecs[0].spec.payload.loop, false, 'Expected loop:false for >=2 videos');
+          assert.strictEqual(replacedSpecs[0].spec.payload.replayAtStartLive, true, 'Expected replayAtStartLive:true');
+
+          // Switch with 1 video -> loop must be true
+          for (const fn of messageListeners) {
+            fn({ data: { __source: 'TT_AUTO_RESTART_PRELOAD', type: 'EXEC_COMMAND', payload: { cmd: 'SWITCH_VIDEO', video_path: 'D:\\videos\\only.mp4', video_name: 'only.mp4', played_count: 1, total_count: 1 } } });
+          }
+          await new Promise((r) => setTimeout(r, 20));
+          assert.strictEqual(replacedSpecs[1].spec.payload.loop, true, 'Expected loop:true for single video');
+
+          // FAV_PLAY_EOF for UNRELATED source id -> ignored
+          assert.strictEqual(typeof signalHandlers['FAV_PLAY_EOF'], 'function', 'Expected FAV_PLAY_EOF subscription');
+          signalHandlers['FAV_PLAY_EOF']({ id: 'other_sticker_99' });
+          assert.strictEqual(posted.filter((m) => m.type === 'REQUEST_NEXT_VIDEO').length, 0);
+
+          // FAV_PLAY_EOF for target vid_1 -> requests next video!
+          signalHandlers['FAV_PLAY_EOF']({ id: 'vid_1' });
+          assert.strictEqual(posted.filter((m) => m.type === 'REQUEST_NEXT_VIDEO').length, 1);
+
+          console.log('VIDEO_EOF_AUTO_SWITCH_OK');
+        }
+
+        runTests().catch((err) => {
+          console.error(err);
+          process.exit(1);
+        });
+        """
+        res = subprocess.run(
+            ["node", "-e", script, str(hook_js)],
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            check=False,
+        )
+        self.assertEqual(res.returncode, 0, msg=res.stdout + "\n" + res.stderr)
+        self.assertIn("VIDEO_EOF_AUTO_SWITCH_OK", res.stdout)
+
+    def test_realtime_viewer_count_and_peak_from_room_audience_signal(self):
+        hook_js = Path(__file__).resolve().parent.parent / "hook" / "auto_restart_hook.js"
+        script = r"""
+        const assert = require('assert');
+        const fs = require('fs');
+        const vm = require('vm');
+        const core = require(process.argv[1]);
+
+        // 1. Pure payload extractor
+        assert.strictEqual(typeof core.extractViewerCountFromAudiencePayload, 'function', 'Expected extractViewerCountFromAudiencePayload export');
+        assert.strictEqual(core.extractViewerCountFromAudiencePayload({ total: 128 }), 128);
+        assert.strictEqual(core.extractViewerCountFromAudiencePayload({ payload: { total: 45 } }), 45);
+        assert.strictEqual(core.extractViewerCountFromAudiencePayload({ viewerCount: 12 }), 12);
+        assert.strictEqual(core.extractViewerCountFromAudiencePayload({ total: 0 }), 0);
+        assert.strictEqual(core.extractViewerCountFromAudiencePayload({ total: -5 }), null);
+        assert.strictEqual(core.extractViewerCountFromAudiencePayload(null), null);
+
+        // 2. Isolated Main-World VM E2E: IMMsg.RoomAudienceCount + service.room.onlineAudienceCount + peak tracking + reset on LIVE end
+        const src = fs.readFileSync(process.argv[1], 'utf8');
+        assert(src.includes('IMMsg.RoomAudienceCount'), 'Hook must subscribe to IMMsg.RoomAudienceCount');
+        assert(src.includes('onlineAudienceCount'), 'Hook must read service.room.onlineAudienceCount');
+
+        const coreMatch = src.match(/function createCoreModule\(\)\s*\{[\s\S]*?\n\}/);
+        const sIdx = src.indexOf('const mainWorldScript = `');
+        const bodyStart = sIdx + 'const mainWorldScript = `'.length;
+        const bodyEnd = src.lastIndexOf('`;');
+        const mainWorldBody = src.slice(bodyStart, bodyEnd)
+          .replace(/\\`/g, '`')
+          .replace(/\\\$\{/g, '${')
+          .replace(/\\\\/g, '\\')
+          .replace('${createCoreModule.toString()}', () => coreMatch[0])
+          .replace('${HOOK_VERSION}', core.HOOK_VERSION);
+
+        const signalHandlers = {};
+        const posted = [];
+        const intervals = [];
+        let mockIsLive = true;
+        let roomAudienceCount = 42;
+
+        const mockSvc = {
+          app: { mainPageMode: { get: async () => 'MAIN', getSnapshot: () => 'MAIN' } },
+          signal: {
+            sub: (name, fn) => { signalHandlers[name] = fn; return () => {}; },
+            pub: () => {}
+          },
+          source: {
+            sceneSource: { getSnapshot: () => ({}) },
+            currentScene: { getSnapshot: () => 's1' },
+            updateSource: async () => ({ result: true })
+          },
+          room: {
+            isBanned: { getSnapshot: () => false },
+            onlineAudienceCount: { getSnapshot: () => roomAudienceCount }
+          },
+          user: { anchorInfo: { getSnapshot: () => ({ display_id: 'viewer_host' }) } }
+        };
+
+        const ctx = vm.createContext({
+          console, Date, Math, JSON, String, Number, Boolean, Array, Object, Set, Map, WeakSet, RegExp, Promise, Error, Function,
+          encodeURIComponent,
+          setInterval: (fn, ms) => { intervals.push({ fn, ms }); return intervals.length; },
+          clearInterval: () => {},
+          setTimeout: () => 1,
+          clearTimeout: () => {},
+          location: { href: 'file:///C:/Program%20Files/TikTok%20LIVE%20Studio/1.41.2/resources/app/html/main/index.html' },
+          document: {
+            body: { appendChild: () => {} },
+            getElementById: () => null,
+            createElement: () => ({ style: {}, addEventListener: () => {} }),
+            querySelector: (sel) => (mockIsLive && sel === '[class*="living-"]' ? {} : null),
+            querySelectorAll: () => []
+          },
+          MutationObserver: class { observe() {} disconnect() {} },
+          service: mockSvc,
+          window: null,
+          globalThis: null
+        });
+        ctx.window = ctx;
+        ctx.globalThis = ctx;
+        ctx.postMessage = (msg) => { posted.push(msg); };
+        ctx.addEventListener = () => {};
+
+        vm.runInContext(mainWorldBody, ctx);
+
+        const lastState = () => {
+          const states = posted.filter((m) => m && m.type === 'WRITE_STATE');
+          return states[states.length - 1].payload;
+        };
+
+        // Tick 1: reads initial 42 from onlineAudienceCount
+        for (const it of intervals) it.fn();
+        let st = lastState();
+        assert.strictEqual(st.live_stats.viewers, 42);
+        assert.strictEqual(st.live_stats.peak_viewers, 42);
+
+        // Signal pushes 185 viewers
+        assert.strictEqual(typeof signalHandlers['IMMsg.RoomAudienceCount'], 'function');
+        roomAudienceCount = 185;
+        signalHandlers['IMMsg.RoomAudienceCount']({ payload: { total: 185 } });
+        for (const it of intervals) it.fn();
+        st = lastState();
+        assert.strictEqual(st.live_stats.viewers, 185);
+        assert.strictEqual(st.live_stats.peak_viewers, 185);
+
+        // Viewers drop to 96 -> current=96, peak remains 185
+        roomAudienceCount = 96;
+        signalHandlers['IMMsg.RoomAudienceCount']({ payload: { total: 96 } });
+        for (const it of intervals) it.fn();
+        st = lastState();
+        assert.strictEqual(st.live_stats.viewers, 96);
+        assert.strictEqual(st.live_stats.peak_viewers, 185);
+
+        // Stream ends -> resets to null
+        mockIsLive = false;
+        roomAudienceCount = 0;
+        for (const it of intervals) it.fn();
+        st = lastState();
+        assert.strictEqual(st.live_stats.viewers, null);
+        assert.strictEqual(st.live_stats.peak_viewers, null);
+
+        console.log('REALTIME_VIEWERS_OK');
+        """
+        res = subprocess.run(
+            ["node", "-e", script, str(hook_js)],
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            check=False,
+        )
+        self.assertEqual(res.returncode, 0, msg=res.stdout + "\n" + res.stderr)
+        self.assertIn("REALTIME_VIEWERS_OK", res.stdout)
+
+    def test_hidden_fullscreen_image_add_replace_fullscreen_and_hide(self):
+        hook_js = Path(__file__).resolve().parent.parent / "hook" / "auto_restart_hook.js"
+        script = r"""
+        const assert = require('assert');
+        const fs = require('fs');
+        const vm = require('vm');
+        const core = require(process.argv[1]);
+
+        async function runTests() {
+          // 1. Pure helpers
+          assert.strictEqual(typeof core.findTargetImageSource, 'function', 'Expected findTargetImageSource export');
+          assert.strictEqual(typeof core.selectNextImageFromList, 'function', 'Expected selectNextImageFromList export');
+
+          const sceneMap = {
+            s1: {
+              data: {
+                v1: { id: 'v1', name: 'Video', type: 'media', payload: { file: 'a.mp4' } },
+                i1: { id: 'i1', name: 'Image', type: 'image', visible: false, payload: { file: 'old.png' } }
+              }
+            }
+          };
+          const found = core.findTargetImageSource(sceneMap, 's1', '');
+          assert(found && found.id === 'i1');
+          assert.strictEqual(core.findTargetImageSource({ s1: { data: { v1: sceneMap.s1.data.v1 } } }, 's1', ''), null);
+
+          const picked = core.selectNextImageFromList(['D:\\imgs\\1.png', 'D:\\imgs\\2.jpg'], { played_files: ['D:\\imgs\\1.png'], current_video: 'D:\\imgs\\1.png' });
+          assert.strictEqual(picked.success, true);
+          assert.strictEqual(picked.image_name, '2.jpg');
+
+          // 2. Engine calls requestSwitchHiddenImageFn on manualStartLive AND cooldown when enabled
+          let imgReqCalls = 0;
+          let live = false;
+          const engine = new core.AutoRestartEngine({
+            config: {
+              enabled: true,
+              cooldown_min_sec: 10,
+              cooldown_max_sec: 10,
+              use_jitter: false,
+              hidden_image_enabled: true,
+              hidden_image_library_dir: 'D:\\imgs'
+            },
+            videoSwitchDelayMs: 20,
+            isLiveFn: () => live,
+            startLiveFn: () => { live = true; },
+            stopLiveFn: () => { live = false; },
+            requestSwitchHiddenImageFn: () => { imgReqCalls += 1; },
+            onStateChange: () => {},
+            onLogEvent: () => {}
+          });
+          engine.manualStartLive();
+          assert.strictEqual(imgReqCalls, 1, 'Expected hidden image refresh on manualStartLive');
+          engine.syncLiveStatus(true);
+          engine.triggerRestriction('test_img', true);
+          await new Promise((r) => setTimeout(r, 60));
+          assert.strictEqual(imgReqCalls, 2, 'Expected hidden image refresh during auto-restart cooldown');
+          engine.cancelCooldown();
+
+          // 3. Isolated Main-World VM E2E:
+          //    Case A: Scene has NO Image source -> addSource -> fullScreenSource('cover') -> toggleVisible(false)
+          //    Case B: Scene ALREADY has Image source -> replaceSource -> fullScreenSource('cover') -> toggleVisible(false)
+          const src = fs.readFileSync(process.argv[1], 'utf8');
+          assert(src.includes('APPLY_HIDDEN_IMAGE'), 'Missing APPLY_HIDDEN_IMAGE command handler');
+          assert(src.includes('fullScreenSource'), 'Missing fullScreenSource call');
+
+          const coreMatch = src.match(/function createCoreModule\(\)\s*\{[\s\S]*?\n\}/);
+          const sIdx = src.indexOf('const mainWorldScript = `');
+          const bodyStart = sIdx + 'const mainWorldScript = `'.length;
+          const bodyEnd = src.lastIndexOf('`;');
+          const mainWorldBody = src.slice(bodyStart, bodyEnd)
+            .replace(/\\`/g, '`')
+            .replace(/\\\$\{/g, '${')
+            .replace(/\\\\/g, '\\')
+            .replace('${createCoreModule.toString()}', () => coreMatch[0])
+            .replace('${HOOK_VERSION}', core.HOOK_VERSION);
+
+          const calls = [];
+          const sceneData = {
+            v1: { id: 'v1', name: 'Video', type: 'media', payload: { file: 'v.mp4' } }
+          };
+          let sceneOrder = ['v1'];
+          const messageListeners = [];
+
+          const mockSvc = {
+            app: { mainPageMode: { get: async () => 'MAIN', getSnapshot: () => 'MAIN' } },
+            signal: { sub: () => () => {}, pub: () => {} },
+            source: {
+              sceneSource: { getSnapshot: () => ({ s1: { data: sceneData, order: sceneOrder.slice() } }) },
+              currentScene: { getSnapshot: () => 's1' },
+              addSource: async (spec, opts) => {
+                calls.push({ op: 'addSource', spec, opts });
+                sceneData.img_new = Object.assign({ id: 'img_new' }, spec);
+                sceneOrder.push('img_new'); // Simulate placed below Video
+                return { id: 'img_new', result: true };
+              },
+              replaceSource: async (id, spec, opts) => {
+                calls.push({ op: 'replaceSource', id, spec, opts });
+                sceneData[id] = Object.assign({ id }, spec);
+                return { result: true };
+              },
+              updateSource: async (id, spec) => {
+                calls.push({ op: 'updateSource', id, spec });
+                return { result: true };
+              },
+              dragSource: async (id, pos, opts) => {
+                calls.push({ op: 'dragSource', id, pos, opts });
+                const idx = sceneOrder.indexOf(id);
+                if (idx >= 0) {
+                  sceneOrder.splice(idx, 1);
+                  sceneOrder.splice(pos.targetPosition, 0, id);
+                }
+                return { result: true };
+              },
+              fullScreenSource: async (id, mode, opts) => {
+                calls.push({ op: 'fullScreenSource', id, mode, opts });
+                return { result: true };
+              },
+              toggleVisible: async (id, opts) => {
+                calls.push({ op: 'toggleVisible', id, opts });
+                if (sceneData[id]) sceneData[id].visible = Boolean(opts && opts.visible);
+                return { result: true };
+              }
+            },
+            room: { isBanned: { getSnapshot: () => false } },
+            user: { anchorInfo: { getSnapshot: () => ({ display_id: 'img_host' }) } }
+          };
+
+          const ctx = vm.createContext({
+            console, Date, Math, JSON, String, Number, Boolean, Array, Object, Set, Map, WeakSet, RegExp, Promise, Error, Function,
+            encodeURIComponent,
+            setInterval: () => 1,
+            clearInterval: () => {},
+            setTimeout: (fn, ms) => { if (ms <= 300) setTimeout(fn, 10); return 1; },
+            clearTimeout: () => {},
+            location: { href: 'file:///C:/Program%20Files/TikTok%20LIVE%20Studio/1.41.2/resources/app/html/main/index.html' },
+            document: {
+              body: { appendChild: () => {} },
+              getElementById: () => null,
+              createElement: () => ({ style: {}, addEventListener: () => {} }),
+              querySelector: () => null,
+              querySelectorAll: () => []
+            },
+            MutationObserver: class { observe() {} disconnect() {} },
+            service: mockSvc,
+            window: null,
+            globalThis: null
+          });
+          ctx.window = ctx;
+          ctx.globalThis = ctx;
+          ctx.postMessage = () => {};
+          ctx.addEventListener = (ev, fn) => { if (ev === 'message') messageListeners.push(fn); };
+
+          vm.runInContext(mainWorldBody, ctx);
+
+          // Case A: First time (no Image source in scene) -> addSource -> dragSource(to 0) -> fullScreenSource -> toggleVisible(false)
+          for (const fn of messageListeners) {
+            fn({ data: { __source: 'TT_AUTO_RESTART_PRELOAD', type: 'EXEC_COMMAND', payload: { cmd: 'APPLY_HIDDEN_IMAGE', image_path: 'D:\\imgs\\bg1.png', image_name: 'bg1.png', used_count: 1, total_count: 3 } } });
+          }
+          await new Promise((r) => setTimeout(r, 80));
+          assert.deepStrictEqual(calls.map((c) => c.op), ['addSource', 'dragSource', 'fullScreenSource', 'toggleVisible']);
+          assert.strictEqual(calls[0].spec.type, 'image');
+          assert.strictEqual(calls[0].spec.payload.file, 'D:\\imgs\\bg1.png');
+          assert.strictEqual(calls[1].id, 'img_new');
+          assert.strictEqual(calls[1].pos.originPosition, 1);
+          assert.strictEqual(calls[1].pos.targetPosition, 0);
+          assert.strictEqual(sceneOrder[0], 'img_new');
+          assert.strictEqual(calls[2].id, 'img_new');
+          assert.strictEqual(calls[2].mode, 'cover');
+          assert.strictEqual(calls[3].id, 'img_new');
+          assert.strictEqual(calls[3].opts.visible, false);
+
+          // Case B: Existing Image was manually dragged BELOW Video -> replaceSource -> dragSource(to 0) -> fullScreenSource -> toggleVisible(false)
+          calls.length = 0;
+          sceneOrder = ['v1', 'img_new'];
+          for (const fn of messageListeners) {
+            fn({ data: { __source: 'TT_AUTO_RESTART_PRELOAD', type: 'EXEC_COMMAND', payload: { cmd: 'APPLY_HIDDEN_IMAGE', image_path: 'D:\\imgs\\bg2.jpg', image_name: 'bg2.jpg', used_count: 2, total_count: 3 } } });
+          }
+          await new Promise((r) => setTimeout(r, 80));
+          assert.deepStrictEqual(calls.map((c) => c.op), ['replaceSource', 'dragSource', 'fullScreenSource', 'toggleVisible']);
+          assert.strictEqual(calls[0].id, 'img_new');
+          assert.strictEqual(calls[0].spec.payload.file, 'D:\\imgs\\bg2.jpg');
+          assert.strictEqual(calls[1].pos.targetPosition, 0);
+          assert.strictEqual(sceneOrder[0], 'img_new');
+          assert.strictEqual(calls[3].opts.visible, false);
+
+          // Case C: Existing Image is ALREADY at top (index 0) -> no redundant dragSource call
+          calls.length = 0;
+          for (const fn of messageListeners) {
+            fn({ data: { __source: 'TT_AUTO_RESTART_PRELOAD', type: 'EXEC_COMMAND', payload: { cmd: 'APPLY_HIDDEN_IMAGE', image_path: 'D:\\imgs\\bg3.png', image_name: 'bg3.png', used_count: 3, total_count: 3 } } });
+          }
+          await new Promise((r) => setTimeout(r, 80));
+          assert.deepStrictEqual(calls.map((c) => c.op), ['replaceSource', 'fullScreenSource', 'toggleVisible']);
+
+          console.log('HIDDEN_FULLSCREEN_IMAGE_OK');
+          process.exit(0);
+        }
+
+        runTests().catch((err) => {
+          console.error(err);
+          process.exit(1);
+        });
+        """
+        res = subprocess.run(
+            ["node", "-e", script, str(hook_js)],
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            check=False,
+        )
+        self.assertEqual(res.returncode, 0, msg=res.stdout + "\n" + res.stderr)
+        self.assertIn("HIDDEN_FULLSCREEN_IMAGE_OK", res.stdout)
+
+    def test_viewer_threshold_image_flash_duration_and_cooldown(self):
+        hook_js = Path(__file__).resolve().parent.parent / "hook" / "auto_restart_hook.js"
+        script = r"""
+        const assert = require('assert');
+        const fs = require('fs');
+        const vm = require('vm');
+        const core = require(process.argv[1]);
+
+        async function runTests() {
+          // 1. Unit tests for ViewerImageFlashController
+          assert.strictEqual(typeof core.ViewerImageFlashController, 'function', 'Expected ViewerImageFlashController export');
+
+          let fakeNow = 1000000;
+          const visEvents = [];
+          const logs = [];
+          const ctrl = new core.ViewerImageFlashController({
+            config: {
+              image_flash_on_viewers_enabled: true,
+              image_flash_viewer_threshold: 50,
+              image_flash_duration_sec: 0.05,
+              image_flash_cooldown_min: 10
+            },
+            nowFn: () => fakeNow,
+            showImageFn: () => { visEvents.push('show'); return true; },
+            hideImageFn: () => { visEvents.push('hide'); return true; },
+            onLogEvent: (t, m) => logs.push({ t, m }),
+            onStateChange: () => {}
+          });
+
+          // Below threshold -> does not trigger
+          assert.strictEqual(ctrl.evaluateViewers(true, 49), false);
+          assert.deepStrictEqual(visEvents, []);
+
+          // Not live -> does not trigger even if >= threshold
+          assert.strictEqual(ctrl.evaluateViewers(false, 100), false);
+          assert.deepStrictEqual(visEvents, []);
+
+          // Reaches threshold while LIVE -> shows immediately, auto-hides after duration
+          assert.strictEqual(ctrl.evaluateViewers(true, 55), true);
+          assert.strictEqual(ctrl.isShowing, true);
+          assert.deepStrictEqual(visEvents, ['show']);
+          assert(logs.some((e) => e.t === 'IMAGE_FLASH_SHOW'));
+
+          await new Promise((r) => setTimeout(r, 90));
+          assert.strictEqual(ctrl.isShowing, false);
+          assert.deepStrictEqual(visEvents, ['show', 'hide']);
+          assert(logs.some((e) => e.t === 'IMAGE_FLASH_HIDE'));
+
+          // Within 10-minute cooldown -> MUST NOT re-trigger even if viewers stay >= 50
+          fakeNow += 5 * 60 * 1000; // +5 min
+          assert.strictEqual(ctrl.evaluateViewers(true, 120), false);
+          assert.deepStrictEqual(visEvents, ['show', 'hide']);
+
+          // Manual test works even during cooldown and does NOT reset cooldown
+          const prevCooldownUntil = ctrl.cooldownUntilTs;
+          assert.strictEqual(ctrl.triggerManualTest(0.04), true);
+          assert.strictEqual(ctrl.cooldownUntilTs, prevCooldownUntil);
+          await new Promise((r) => setTimeout(r, 80));
+          assert.deepStrictEqual(visEvents, ['show', 'hide', 'show', 'hide']);
+
+          // After 10-minute cooldown expires -> triggers again!
+          fakeNow += 6 * 60 * 1000; // total +11 min
+          assert.strictEqual(ctrl.evaluateViewers(true, 60), true);
+          assert.strictEqual(ctrl.isShowing, true);
+          // If LIVE ends mid-flash -> immediately hides!
+          ctrl.onLiveStateChange(false);
+          assert.strictEqual(ctrl.isShowing, false);
+          assert.deepStrictEqual(visEvents, ['show', 'hide', 'show', 'hide', 'show', 'hide']);
+
+          // 2. Isolated Main-World VM E2E: IMMsg.RoomAudienceCount hits threshold -> toggleVisible(true) -> auto toggleVisible(false)
+          const src = fs.readFileSync(process.argv[1], 'utf8');
+          assert(src.includes('TEST_IMAGE_FLASH'), 'Missing TEST_IMAGE_FLASH command handler');
+
+          const coreMatch = src.match(/function createCoreModule\(\)\s*\{[\s\S]*?\n\}/);
+          const sIdx = src.indexOf('const mainWorldScript = `');
+          const bodyStart = sIdx + 'const mainWorldScript = `'.length;
+          const bodyEnd = src.lastIndexOf('`;');
+          const mainWorldBody = src.slice(bodyStart, bodyEnd)
+            .replace(/\\`/g, '`')
+            .replace(/\\\$\{/g, '${')
+            .replace(/\\\\/g, '\\')
+            .replace('${createCoreModule.toString()}', () => coreMatch[0])
+            .replace('${HOOK_VERSION}', core.HOOK_VERSION);
+
+          const signalHandlers = {};
+          const visCalls = [];
+          const messageListeners = [];
+          const intervals = [];
+
+          const mockSvc = {
+            app: { mainPageMode: { get: async () => 'MAIN', getSnapshot: () => 'MAIN' } },
+            signal: {
+              sub: (name, fn) => { signalHandlers[name] = fn; return () => {}; },
+              pub: () => {}
+            },
+            source: {
+              sceneSource: {
+                getSnapshot: () => ({
+                  s1: {
+                    data: {
+                      v1: { id: 'v1', name: 'Video', type: 'media', payload: { file: 'v.mp4' } },
+                      img1: { id: 'img1', name: 'Image', type: 'image', visible: false, payload: { file: 'D:\\imgs\\a.png' } }
+                    },
+                    order: ['img1', 'v1']
+                  }
+                })
+              },
+              currentScene: { getSnapshot: () => 's1' },
+              updateSource: async () => ({ result: true }),
+              toggleVisible: async (id, opts) => {
+                visCalls.push({ id, visible: Boolean(opts && opts.visible) });
+                return { result: true };
+              }
+            },
+            room: {
+              isBanned: { getSnapshot: () => false },
+              onlineAudienceCount: { getSnapshot: () => 20 }
+            },
+            user: { anchorInfo: { getSnapshot: () => ({ display_id: 'flash_host' }) } }
+          };
+
+          const ctx = vm.createContext({
+            console, Date, Math, JSON, String, Number, Boolean, Array, Object, Set, Map, WeakSet, RegExp, Promise, Error, Function,
+            encodeURIComponent,
+            setInterval: (fn, ms) => { intervals.push({ fn, ms }); return intervals.length; },
+            clearInterval: () => {},
+            setTimeout: (fn, ms) => {
+              if (ms >= 2000) return 1; // ignore 2500ms pill timer
+              return setTimeout(fn, ms);
+            },
+            clearTimeout,
+            location: { href: 'file:///C:/Program%20Files/TikTok%20LIVE%20Studio/1.41.2/resources/app/html/main/index.html' },
+            document: {
+              body: { appendChild: () => {} },
+              getElementById: () => null,
+              createElement: () => ({ style: {}, addEventListener: () => {} }),
+              querySelector: (sel) => (sel === '[class*="living-"]' ? {} : null),
+              querySelectorAll: () => []
+            },
+            MutationObserver: class { observe() {} disconnect() {} },
+            service: mockSvc,
+            window: null,
+            globalThis: null
+          });
+          ctx.window = ctx;
+          ctx.globalThis = ctx;
+          ctx.postMessage = () => {};
+          ctx.addEventListener = (ev, fn) => { if (ev === 'message') messageListeners.push(fn); };
+
+          vm.runInContext(mainWorldBody, ctx);
+
+          // Sync config & enter LIVE via heartbeat
+          for (const fn of messageListeners) {
+            fn({
+              data: {
+                __source: 'TT_AUTO_RESTART_PRELOAD',
+                type: 'SYNC_CONFIG',
+                payload: {
+                  image_flash_on_viewers_enabled: true,
+                  image_flash_viewer_threshold: 50,
+                  image_flash_duration_sec: 0.06,
+                  image_flash_cooldown_min: 10
+                }
+              }
+            });
+          }
+          for (const it of intervals) it.fn();
+          assert.deepStrictEqual(visCalls, []);
+
+          // Realtime audience jumps to 75 -> should immediately unhide img1, then auto-hide after ~60ms
+          signalHandlers['IMMsg.RoomAudienceCount']({ payload: { total: 75 } });
+          await new Promise((r) => setTimeout(r, 15));
+          assert.deepStrictEqual(visCalls, [{ id: 'img1', visible: true }]);
+
+          await new Promise((r) => setTimeout(r, 110));
+          assert.deepStrictEqual(visCalls, [
+            { id: 'img1', visible: true },
+            { id: 'img1', visible: false }
+          ]);
+
+          // Second audience spike during cooldown -> MUST NOT re-trigger
+          signalHandlers['IMMsg.RoomAudienceCount']({ payload: { total: 150 } });
+          await new Promise((r) => setTimeout(r, 30));
+          assert.strictEqual(visCalls.length, 2);
+
+          console.log('VIEWER_IMAGE_FLASH_OK');
+          process.exit(0);
+        }
+
+        runTests().catch((err) => {
+          console.error(err);
+          process.exit(1);
+        });
+        """
+        res = subprocess.run(
+            ["node", "-e", script, str(hook_js)],
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            check=False,
+        )
+        self.assertEqual(res.returncode, 0, msg=res.stdout + "\n" + res.stderr)
+        self.assertIn("VIEWER_IMAGE_FLASH_OK", res.stdout)
 
 
 if __name__ == "__main__":

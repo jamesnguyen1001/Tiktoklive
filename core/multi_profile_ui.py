@@ -35,6 +35,7 @@ from core.monitor_service import MultiProfileMonitor, send_telegram_alert
 from core.paths import app_data_dir, default_studio_data_dir
 from core.proxy_helper import check_proxy_connection, stop_all_proxy_forwarders
 from core.shutdown_timer import ShutdownTimers, format_remaining, parse_when
+from core.video_library import pick_next_video
 from core.violation_stats import (
     ViolationStatsTracker,
     format_violation_badge,
@@ -72,6 +73,60 @@ def _fmt_metric(val: Any) -> str:
     if n >= 1_000:
         return f"{n / 1_000:.1f}".rstrip("0").rstrip(".") + "K"
     return str(n)
+
+
+def format_profile_metrics_lines(
+    uid: str,
+    ar_status: str,
+    restart_count: int,
+    live_stats: dict[str, Any] | None,
+    follower_count: Any = None,
+    heart_count: Any = None,
+    follower_goal_enabled: bool = False,
+    follower_goal_target: Any = 1000,
+) -> tuple[str, str, str, str]:
+    """Return (row1_left, row1_right, row2_metrics_text, row2_color) cleanly without clipping."""
+    ls = live_stats if isinstance(live_stats, dict) else {}
+    dur = str(ls.get("duration") or "--:--:--")
+    is_live = str(ar_status or "").upper() == "LIVE"
+    row1_left = f"📺 @{uid}" if uid else "📺 --"
+
+    if ar_status == "PAUSED_GOAL":
+        row1_right = "🎯 ĐẠT MỤC TIÊU"
+    elif is_live:
+        row1_right = f"LIVE • Lần {int(restart_count or 0)} • ⏱ {dur}"
+    else:
+        row1_right = f"{ar_status or 'IDLE'} • Lần {int(restart_count or 0)}"
+
+    fc = _fmt_metric(follower_count)
+    hc = _fmt_metric(heart_count)
+    parts: list[str] = []
+
+    viewers_raw = ls.get("viewers")
+    peak_raw = ls.get("peak_viewers")
+    has_viewers = is_live and viewers_raw is not None and not isinstance(viewers_raw, bool)
+    if has_viewers:
+        try:
+            v_int = max(0, int(viewers_raw))
+            v_txt = f"👁 {_fmt_metric(v_int)}"
+            if peak_raw is not None and not isinstance(peak_raw, bool):
+                p_int = max(v_int, int(peak_raw))
+                if p_int > 0:
+                    v_txt += f" (Đỉnh: {_fmt_metric(p_int)})"
+            parts.append(v_txt)
+        except (TypeError, ValueError):
+            has_viewers = False
+
+    if follower_goal_enabled:
+        tgt = sanitize_follower_target(follower_goal_target, default=1000)
+        parts.append(f"👤 {fc}/🎯{_fmt_metric(tgt)}")
+    else:
+        parts.append(f"👤 {fc}")
+    parts.append(f"👍 {hc}")
+
+    row2_text = " • ".join(parts)
+    row2_color = C_SEL if has_viewers else C_SUB
+    return row1_left, row1_right, row2_text, row2_color
 
 
 def wait_for_hook_and_start_live(
@@ -511,13 +566,14 @@ class MultiProfileTabController:
         hdr = tk.Frame(self.parent, bg=C_CARD, padx=10, pady=8)
         hdr.pack(fill=tk.X, padx=(10, 6), pady=(6, 4))
 
-        tk.Label(
+        self.lbl_list_title = tk.Label(
             hdr,
             text="📋 DANH SÁCH PROFILE",
             bg=C_CARD,
             fg=C_SEL,
             font=("Segoe UI", 10, "bold"),
-        ).pack(side=tk.LEFT)
+        )
+        self.lbl_list_title.pack(side=tk.LEFT)
 
         tk.Button(
             hdr,
@@ -670,10 +726,15 @@ class MultiProfileTabController:
 
         row_info = tk.Frame(card, bg=C_CARD)
         row_info.pack(fill=tk.X, pady=(2, 1))
-        lbl_chan = tk.Label(row_info, text="📺 -- • ⏱ --:--:--", bg=C_CARD, fg=C_SEL, font=("Segoe UI", 8))
+        lbl_chan = tk.Label(row_info, text="📺 --", bg=C_CARD, fg=C_SEL, font=("Segoe UI", 8, "bold"))
         lbl_chan.pack(side=tk.LEFT)
-        lbl_ar = tk.Label(row_info, text="IDLE", bg=C_CARD, fg=C_SUB, font=("Segoe UI", 8))
+        lbl_ar = tk.Label(row_info, text="IDLE", bg=C_CARD, fg=C_SUB, font=("Segoe UI", 8, "bold"))
         lbl_ar.pack(side=tk.RIGHT)
+
+        row_metrics = tk.Frame(card, bg=C_CARD)
+        row_metrics.pack(fill=tk.X, pady=(0, 1))
+        lbl_metrics = tk.Label(row_metrics, text="👤 -- • 👍 --", bg=C_CARD, fg=C_SUB, font=("Segoe UI", 8))
+        lbl_metrics.pack(side=tk.LEFT)
 
         row_meta = tk.Frame(card, bg=C_CARD)
         row_meta.pack(fill=tk.X, pady=(1, 2))
@@ -741,7 +802,20 @@ class MultiProfileTabController:
             _b(btns_row2, "🗑", lambda pid=p_id: self._delete_profile(pid), C_RED)
 
         # Clicking anywhere on the card selects this profile immediately!
-        for clickable in (card, top, lbl_title, row_info, lbl_chan, row_meta, lbl_video, lbl_meta, row_vio, lbl_vio):
+        for clickable in (
+            card,
+            top,
+            lbl_title,
+            row_info,
+            lbl_chan,
+            row_metrics,
+            lbl_metrics,
+            row_meta,
+            lbl_video,
+            lbl_meta,
+            row_vio,
+            lbl_vio,
+        ):
             clickable.bind("<Button-1>", lambda _e, pid=p_id: self._select_profile(pid))
             if not is_default:
                 clickable.bind("<Double-Button-1>", lambda _e, pid=p_id: self._edit_profile(pid))
@@ -751,6 +825,7 @@ class MultiProfileTabController:
             "lbl_run": lbl_run,
             "lbl_ar": lbl_ar,
             "lbl_chan": lbl_chan,
+            "lbl_metrics": lbl_metrics,
             "lbl_video": lbl_video,
             "lbl_vio": lbl_vio,
             "lbl_alert": lbl_alert,
@@ -785,10 +860,49 @@ class MultiProfileTabController:
         saved = safe_read_json(cfg_path, default=None)
         if saved:
             cfg.update(saved)
-        cfg["video_library_dir"] = video_dir
-        if video_dir:
+        prev_dir = str(cfg.get("video_library_dir") or "").strip()
+        clean_dir = str(video_dir or "").strip()
+        cfg["video_library_dir"] = clean_dir
+        if clean_dir:
             cfg["video_rotation_enabled"] = True
         atomic_write_json(cfg_path, cfg)
+
+        if clean_dir and clean_dir.lower() != prev_dir.lower():
+            orig_running, running_ids = self.manager.get_running_status_snapshot()
+            is_running = orig_running if p_id == 0 else (p_id in running_ids)
+            if is_running:
+                res = pick_next_video(
+                    clean_dir,
+                    ipc / "video_state.json",
+                    profile_key=f"p_{p_id}",
+                    shared_claims_path=app_data_dir() / "shared_video_claims.json",
+                )
+                if res.get("success"):
+                    if p_id == 0:
+                        ipc_w, logs_w = self._default_ipc_and_logs()
+                        lbl_w = "Studio Gốc"
+                    else:
+                        prof = self.manager.get_profile(p_id)
+                        ipc_w = prof.ipc_dir if prof else ipc
+                        logs_w = prof.logs_dir if prof else (ipc.parent / "logs")
+                        lbl_w = prof.name if prof else f"Profile #{p_id}"
+                    self.monitor.get_watcher(f"p_{p_id}", lbl_w, ipc_w, logs_w).issue_command(
+                        "SWITCH_VIDEO",
+                        {
+                            "video_path": res["video_path"],
+                            "video_name": res["video_name"],
+                            "source_name": cfg.get("video_source_name", ""),
+                            "played_count": res["played_count"],
+                            "total_count": res["total_count"],
+                            "cycle_reset": res["cycle_reset"],
+                        },
+                    )
+                    append_event_log(
+                        ipc_w,
+                        "AUTO_LOAD_VIDEO_FOLDER",
+                        f"Đã đổi kho video mới -> Tự nạp sẵn video vào Scene: {res['video_name']} ({res['played_count']}/{res['total_count']})",
+                        {},
+                    )
 
     def _add_profile(self) -> None:
         dlg = ProfileDialog(self.root, "Thêm Profile TikTok LIVE Studio mới")
@@ -1324,6 +1438,8 @@ class MultiProfileTabController:
             return
         cfgs = cfgs or {}
         vio_summaries = vio_summaries or {}
+        total_live_viewers = 0
+        any_live_viewers = False
         for pid, wd in self._cards.items():
             is_run = orig_running if pid == 0 else (pid in running_ids)
             wd["lbl_run"].configure(
@@ -1348,27 +1464,40 @@ class MultiProfileTabController:
                 else:
                     btn_live.configure(text="🔴 Phát LIVE", bg="#fe2c55")
             rcnt = int(st.get("restart_count_total") or 0)
-            if ar_status == "PAUSED_GOAL":
-                wd["lbl_ar"].configure(text="🎯 ĐẠT MỤC TIÊU", fg=C_GREEN)
-            else:
-                wd["lbl_ar"].configure(
-                    text=f"{ar_status} • Lần {rcnt}",
-                    fg=C_GREEN if ar_status == "LIVE" else (C_RED if "PAUSED" in ar_status else C_SUB),
-                )
             ch = st.get("channel_info") if isinstance(st.get("channel_info"), dict) else {}
-            uid = clean_unique_id(ch.get("unique_id", ""))
+            uid = clean_unique_id(ch.get("unique_id", "")) or self._channel_ids.get(pid, "")
             if uid:
                 self._channel_ids[pid] = uid
-                cstats = self.channel_cache.get_cached(uid) or {}
-                fc_raw = cstats.get("follower_count") if cstats.get("follower_count") is not None else ch.get("follower_count")
-                fc = _fmt_metric(fc_raw)
-                hc = _fmt_metric(cstats.get("heart_count"))
-                dur = (st.get("live_stats") or {}).get("duration", "--:--:--")
-                goal_txt = ""
-                if cfg.get("follower_goal_enabled"):
-                    tgt = sanitize_follower_target(cfg.get("follower_goal_target"), default=1000)
-                    goal_txt = f" • 🎯 {_fmt_metric(tgt)}"
-                wd["lbl_chan"].configure(text=f"📺 @{uid} • 👤 {fc}{goal_txt} • 👍 {hc} • ⏱ {dur}")
+            cstats = self.channel_cache.get_cached(uid) if uid else None
+            cstats = cstats or {}
+            fc_raw = cstats.get("follower_count") if cstats.get("follower_count") is not None else ch.get("follower_count")
+            hc_raw = cstats.get("heart_count")
+            ls = st.get("live_stats") if isinstance(st.get("live_stats"), dict) else {}
+            if is_live_now and ls.get("viewers") is not None and not isinstance(ls.get("viewers"), bool):
+                try:
+                    total_live_viewers += max(0, int(ls["viewers"]))
+                    any_live_viewers = True
+                except (TypeError, ValueError):
+                    pass
+
+            r1_left, r1_right, r2_text, r2_color = format_profile_metrics_lines(
+                uid=uid,
+                ar_status="LIVE" if (is_live_now and ar_status != "PAUSED_GOAL") else ar_status,
+                restart_count=rcnt,
+                live_stats=ls,
+                follower_count=fc_raw,
+                heart_count=hc_raw,
+                follower_goal_enabled=bool(cfg.get("follower_goal_enabled")),
+                follower_goal_target=cfg.get("follower_goal_target", 1000),
+            )
+            wd["lbl_chan"].configure(text=r1_left)
+            wd["lbl_ar"].configure(
+                text=r1_right,
+                fg=C_GREEN if (ar_status == "PAUSED_GOAL" or is_live_now) else (C_RED if "PAUSED" in ar_status else C_SUB),
+            )
+            lbl_metrics = wd.get("lbl_metrics")
+            if lbl_metrics is not None:
+                lbl_metrics.configure(text=r2_text, fg=r2_color)
 
             ralert = st.get("restriction_alert") if isinstance(st.get("restriction_alert"), dict) else None
             if ar_status == "PAUSED_GOAL":
@@ -1387,6 +1516,12 @@ class MultiProfileTabController:
                 wd["lbl_timer"].pack(anchor=tk.W, before=wd["btns"])
             else:
                 wd["lbl_timer"].pack_forget()
+
+        if hasattr(self, "lbl_list_title"):
+            if any_live_viewers:
+                self.lbl_list_title.configure(text=f"📋 DANH SÁCH PROFILE • 👁 {_fmt_metric(total_live_viewers)}")
+            else:
+                self.lbl_list_title.configure(text="📋 DANH SÁCH PROFILE")
 
     def shutdown(self) -> None:
         self._closing = True

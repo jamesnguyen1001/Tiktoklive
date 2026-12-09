@@ -52,6 +52,7 @@ from core.updater import (
     publish_update_to_github,
     read_local_version,
 )
+from core.image_library import get_image_library_summary, pick_next_image
 from core.video_library import get_library_summary, pick_next_video
 
 BASE_DIR = Path(__file__).resolve().parent
@@ -118,6 +119,7 @@ class TikTokAutoRestartApp:
         self.active_profile_label = "🏠 Studio Gốc (Mặc định)"
         self.config_path = self.ipc_dir / "config.json"
         self.video_state_path = self.ipc_dir / "video_state.json"
+        self.image_state_path = self.ipc_dir / "image_state.json"
         self.title_state_path = self.ipc_dir / "title_state.json"
 
         self.config = default_config()
@@ -163,6 +165,7 @@ class TikTokAutoRestartApp:
         self.root.protocol("WM_DELETE_WINDOW", self._on_close_window)
         self._refresh_hook_status_ui()
         self._refresh_video_summary_ui()
+        self._refresh_hidden_image_summary_ui()
         self._refresh_title_summary_ui()
         self.root.after(2500, self._check_update_background)
         self._poll_loop()
@@ -528,6 +531,15 @@ class TikTokAutoRestartApp:
             font=("Segoe UI", 10),
         )
         self.lbl_restarts.pack(side=tk.LEFT, padx=(0, 20))
+
+        self.lbl_live_viewers = tk.Label(
+            metrics_row,
+            text="👁 Đang xem: --",
+            bg="#1b1e2b",
+            fg="#9ea4b8",
+            font=("Segoe UI", 10, "bold"),
+        )
+        self.lbl_live_viewers.pack(side=tk.LEFT)
 
         heartbeat_row = ttk.Frame(card_state, style="Card.TFrame")
         heartbeat_row.pack(fill=tk.X, pady=(4, 0))
@@ -944,6 +956,25 @@ class TikTokAutoRestartApp:
             font=("Segoe UI", 9, "bold"),
         ).pack(side=tk.LEFT)
 
+        vid_row_eof = ttk.Frame(card_video, style="Card.TFrame")
+        vid_row_eof.pack(fill=tk.X, pady=(0, 4))
+
+        self.var_video_switch_on_end = tk.BooleanVar(
+            value=bool(self.config.get("video_switch_on_end_enabled", True))
+        )
+        tk.Checkbutton(
+            vid_row_eof,
+            text="🔁 Hết video tự động chuyển sang video tiếp theo trong kho (nếu chỉ có 1 video sẽ tự lặp)",
+            variable=self.var_video_switch_on_end,
+            bg="#1b1e2b",
+            fg="#00e676",
+            selectcolor="#262a3b",
+            activebackground="#1b1e2b",
+            activeforeground="#00e676",
+            font=("Segoe UI", 9, "bold"),
+            command=self._save_config_from_ui,
+        ).pack(side=tk.LEFT)
+
         vid_row_periodic = ttk.Frame(card_video, style="Card.TFrame")
         vid_row_periodic.pack(fill=tk.X, pady=(2, 4))
 
@@ -995,6 +1026,182 @@ class TikTokAutoRestartApp:
             anchor="w",
         )
         self.lbl_video_summary.pack(side=tk.LEFT, fill=tk.X, expand=True)
+
+        # 4B. Hidden Fullscreen Image Card (inside Tab 1)
+        card_img = ttk.Frame(tab_video_logs, style="Card.TFrame", padding=12)
+        card_img.pack(fill=tk.X, pady=(0, 8))
+
+        ttk.Label(
+            card_img,
+            text="🖼️ Ảnh Ẩn Full Màn Hình (Tự thêm từ thư mục, phóng full & ẩn 🙈)",
+            style="Section.TLabel",
+        ).pack(anchor=tk.W)
+
+        img_row1 = ttk.Frame(card_img, style="Card.TFrame")
+        img_row1.pack(fill=tk.X, pady=(6, 4))
+
+        self.var_hidden_image_enabled = tk.BooleanVar(value=bool(self.config.get("hidden_image_enabled", False)))
+        tk.Checkbutton(
+            img_row1,
+            text="Tự thêm/đổi Ảnh Ẩn full màn hình khi Phát LIVE & Auto-Restart",
+            variable=self.var_hidden_image_enabled,
+            bg="#1b1e2b",
+            fg="#00e676",
+            selectcolor="#262a3b",
+            activebackground="#1b1e2b",
+            activeforeground="#00e676",
+            font=("Segoe UI", 9, "bold"),
+            command=self._save_config_from_ui,
+        ).pack(side=tk.LEFT, padx=(0, 12))
+
+        ttk.Label(img_row1, text="Tên nguồn (trống = Image):").pack(side=tk.LEFT)
+        self.var_hidden_image_source_name = tk.StringVar(value=self.config.get("hidden_image_source_name", ""))
+        tk.Entry(
+            img_row1,
+            textvariable=self.var_hidden_image_source_name,
+            width=14,
+            bg="#262a3b",
+            fg="#fff",
+            insertbackground="#fff",
+            relief=tk.FLAT,
+        ).pack(side=tk.LEFT, padx=6, ipady=2)
+
+        img_row2 = ttk.Frame(card_img, style="Card.TFrame")
+        img_row2.pack(fill=tk.X, pady=4)
+
+        ttk.Label(img_row2, text="Thư mục kho ảnh:").pack(side=tk.LEFT)
+        self.var_hidden_image_dir = tk.StringVar(value=self.config.get("hidden_image_library_dir", ""))
+        tk.Entry(
+            img_row2,
+            textvariable=self.var_hidden_image_dir,
+            bg="#262a3b",
+            fg="#ffffff",
+            insertbackground="#ffffff",
+            relief=tk.FLAT,
+            font=("Segoe UI", 9),
+        ).pack(side=tk.LEFT, fill=tk.X, expand=True, padx=8, ipady=3)
+
+        tk.Button(
+            img_row2,
+            text="Chọn ảnh...",
+            command=self._choose_hidden_image_dir,
+            bg="#32374d",
+            fg="#ffffff",
+            relief=tk.FLAT,
+            padx=10,
+            pady=3,
+            cursor="hand2",
+            font=("Segoe UI", 9),
+        ).pack(side=tk.LEFT, padx=(0, 6))
+
+        tk.Button(
+            img_row2,
+            text="🖼️ Thêm / Đổi Ảnh Ẩn Ngay",
+            command=self._on_apply_hidden_image_now_click,
+            bg="#0ea5e9",
+            fg="#ffffff",
+            relief=tk.FLAT,
+            padx=12,
+            pady=3,
+            cursor="hand2",
+            font=("Segoe UI", 9, "bold"),
+        ).pack(side=tk.LEFT)
+
+        img_row3 = ttk.Frame(card_img, style="Card.TFrame")
+        img_row3.pack(fill=tk.X, pady=(2, 0))
+        self.lbl_hidden_image_summary = tk.Label(
+            img_row3,
+            text="🖼️ Kho ảnh ẩn: Chưa chọn thư mục",
+            bg="#1b1e2b",
+            fg="#9ea4b8",
+            font=("Segoe UI", 9),
+            anchor="w",
+        )
+        self.lbl_hidden_image_summary.pack(side=tk.LEFT, fill=tk.X, expand=True)
+
+        img_row_flash = ttk.Frame(card_img, style="Card.TFrame")
+        img_row_flash.pack(fill=tk.X, pady=(6, 2))
+
+        self.var_img_flash_enabled = tk.BooleanVar(
+            value=bool(self.config.get("image_flash_on_viewers_enabled", False))
+        )
+        tk.Checkbutton(
+            img_row_flash,
+            text="👁 Khi mắt xem ≥",
+            variable=self.var_img_flash_enabled,
+            bg="#1b1e2b",
+            fg="#00f2ea",
+            selectcolor="#262a3b",
+            activebackground="#1b1e2b",
+            activeforeground="#00f2ea",
+            font=("Segoe UI", 9, "bold"),
+            command=self._save_config_from_ui,
+        ).pack(side=tk.LEFT, padx=(0, 3))
+
+        self.var_img_flash_threshold = tk.StringVar(
+            value=str(self.config.get("image_flash_viewer_threshold", 50))
+        )
+        tk.Entry(
+            img_row_flash,
+            textvariable=self.var_img_flash_threshold,
+            width=5,
+            bg="#262a3b",
+            fg="#fff",
+            insertbackground="#fff",
+            relief=tk.FLAT,
+        ).pack(side=tk.LEFT, padx=2, ipady=2)
+
+        ttk.Label(img_row_flash, text="người -> hiện ảnh").pack(side=tk.LEFT, padx=(2, 3))
+        self.var_img_flash_duration = tk.StringVar(
+            value=str(self.config.get("image_flash_duration_sec", 5))
+        )
+        tk.Entry(
+            img_row_flash,
+            textvariable=self.var_img_flash_duration,
+            width=4,
+            bg="#262a3b",
+            fg="#fff",
+            insertbackground="#fff",
+            relief=tk.FLAT,
+        ).pack(side=tk.LEFT, padx=2, ipady=2)
+
+        ttk.Label(img_row_flash, text="giây | Nghỉ lặp:").pack(side=tk.LEFT, padx=(2, 3))
+        self.var_img_flash_cooldown = tk.StringVar(
+            value=str(self.config.get("image_flash_cooldown_min", 10))
+        )
+        tk.Entry(
+            img_row_flash,
+            textvariable=self.var_img_flash_cooldown,
+            width=4,
+            bg="#262a3b",
+            fg="#fff",
+            insertbackground="#fff",
+            relief=tk.FLAT,
+        ).pack(side=tk.LEFT, padx=2, ipady=2)
+        ttk.Label(img_row_flash, text="phút").pack(side=tk.LEFT, padx=(2, 8))
+
+        tk.Button(
+            img_row_flash,
+            text="👁 Hiện thử",
+            command=self._on_test_image_flash_click,
+            bg="#f59e0b",
+            fg="#111827",
+            relief=tk.FLAT,
+            padx=9,
+            pady=2,
+            cursor="hand2",
+            font=("Segoe UI", 8, "bold"),
+        ).pack(side=tk.LEFT)
+
+        self.lbl_img_flash_status = tk.Label(
+            card_img,
+            text="",
+            bg="#1b1e2b",
+            fg="#ffb800",
+            font=("Segoe UI", 8, "bold"),
+            anchor="w",
+        )
+        self.lbl_img_flash_status.pack(fill=tk.X, pady=(1, 0))
 
         # 5. Event Logs Card (inside Tab 1)
         card_logs = ttk.Frame(tab_video_logs, style="Card.TFrame", padding=12)
@@ -1747,9 +1954,44 @@ class TikTokAutoRestartApp:
         chosen = filedialog.askdirectory(title="Chọn thư mục Kho Video LIVE")
         if not chosen:
             return
+        prev_dir = str(self.var_video_dir.get() or "").strip()
         self.var_video_dir.set(chosen)
+        if chosen and not self.var_video_enabled.get():
+            self.var_video_enabled.set(True)
         self._save_config_from_ui()
+        if chosen.strip().lower() != prev_dir.lower():
+            self._auto_load_video_for_current_library()
         self._refresh_video_summary_ui()
+
+    def _auto_load_video_for_current_library(self):
+        lib_dir = str(self.config.get("video_library_dir") or "").strip()
+        if not lib_dir or not self._is_active_profile_running():
+            return
+        res = pick_next_video(
+            lib_dir,
+            self.video_state_path,
+            profile_key=f"p_{self.active_profile_id}",
+            shared_claims_path=app_data_dir() / "shared_video_claims.json",
+        )
+        if not res.get("success"):
+            return
+        self.watcher.issue_command(
+            "SWITCH_VIDEO",
+            {
+                "video_path": res["video_path"],
+                "video_name": res["video_name"],
+                "source_name": self.config.get("video_source_name", ""),
+                "played_count": res["played_count"],
+                "total_count": res["total_count"],
+                "cycle_reset": res["cycle_reset"],
+            },
+        )
+        append_event_log(
+            self.ipc_dir,
+            "AUTO_LOAD_VIDEO_FOLDER",
+            f"Đã chọn kho mới -> Tự nạp sẵn video vào Scene: {res['video_name']} ({res['played_count']}/{res['total_count']})",
+            {},
+        )
 
     def _on_switch_video_now_click(self):
         self._save_config_from_ui()
@@ -1781,6 +2023,90 @@ class TikTokAutoRestartApp:
             {},
         )
         self._refresh_video_summary_ui()
+
+    def _choose_hidden_image_dir(self):
+        chosen = filedialog.askdirectory(title="Chọn thư mục Kho Ảnh Ẩn Full Màn Hình")
+        if not chosen:
+            return
+        prev_dir = str(self.var_hidden_image_dir.get() or "").strip()
+        self.var_hidden_image_dir.set(chosen)
+        if chosen and not self.var_hidden_image_enabled.get():
+            self.var_hidden_image_enabled.set(True)
+        self._save_config_from_ui()
+        if chosen.strip().lower() != prev_dir.lower() and self._is_active_profile_running():
+            self._on_apply_hidden_image_now_click()
+        else:
+            self._refresh_hidden_image_summary_ui()
+
+    def _on_apply_hidden_image_now_click(self):
+        self._save_config_from_ui()
+        lib_dir = self.config.get("hidden_image_library_dir", "")
+        res = pick_next_image(
+            lib_dir,
+            self.image_state_path,
+            profile_key=f"p_{self.active_profile_id}",
+            shared_claims_path=app_data_dir() / "shared_image_claims.json",
+        )
+        if not res.get("success"):
+            messagebox.showwarning("Kho Ảnh Ẩn", res.get("error", "Không thể chọn ảnh tiếp theo"))
+            return
+        self.watcher.issue_command(
+            "APPLY_HIDDEN_IMAGE",
+            {
+                "image_path": res["image_path"],
+                "image_name": res["image_name"],
+                "source_name": self.config.get("hidden_image_source_name", ""),
+                "used_count": res["used_count"],
+                "total_count": res["total_count"],
+                "cycle_reset": res["cycle_reset"],
+            },
+        )
+        append_event_log(
+            self.ipc_dir,
+            "USER_APPLY_HIDDEN_IMAGE",
+            f"Đã gửi lệnh thêm/đổi Ảnh Ẩn full màn hình: {res['image_name']} ({res['used_count']}/{res['total_count']}) & ẩn (🙈)",
+            {},
+        )
+        self._refresh_hidden_image_summary_ui()
+
+    def _on_test_image_flash_click(self):
+        self._save_config_from_ui()
+        dur_sec = self.config.get("image_flash_duration_sec", 5)
+        self.watcher.issue_command("TEST_IMAGE_FLASH", {"duration_sec": dur_sec})
+        append_event_log(
+            self.ipc_dir,
+            "USER_TEST_IMAGE_FLASH",
+            f"Đã gửi lệnh Hiện thử Ảnh full màn hình trong {dur_sec}s rồi tự ẩn lại (🙈).",
+            {},
+        )
+
+    def _refresh_hidden_image_summary_ui(self):
+        if not hasattr(self, "lbl_hidden_image_summary"):
+            return
+        lib_dir = str(self.config.get("hidden_image_library_dir") or "").strip()
+        if not lib_dir:
+            self.lbl_hidden_image_summary.configure(
+                text="🖼️ Kho ảnh ẩn: Chưa chọn thư mục (Bấm 'Chọn ảnh...' để chọn thư mục chứa ảnh)",
+                fg="#9ea4b8",
+            )
+            return
+        summary = get_image_library_summary(lib_dir, self.image_state_path)
+        if not summary.get("valid_dir"):
+            self.lbl_hidden_image_summary.configure(text=f"❌ Thư mục ảnh không tồn tại: {lib_dir}", fg="#ff3b5c")
+            return
+        total = summary["total_count"]
+        used = summary["used_count"]
+        cur = summary["current_image_name"] or "Chưa thêm"
+        if total == 0:
+            self.lbl_hidden_image_summary.configure(
+                text="⚠️ Thư mục chưa có file ảnh hợp lệ (.png, .jpg, .jpeg, .webp, .bmp, .gif)",
+                fg="#ffb800",
+            )
+        else:
+            self.lbl_hidden_image_summary.configure(
+                text=f"🖼️ Kho ảnh: {total} ảnh | Đã dùng vòng này: {used}/{total} | Đang gắn (ẩn): {cur}",
+                fg="#00e676" if self.config.get("hidden_image_enabled") else "#d0d6e8",
+            )
 
     def _refresh_video_summary_ui(self, state: dict | None = None):
         lib_dir = self.config.get("video_library_dir", "").strip()
@@ -1843,6 +2169,21 @@ class TikTokAutoRestartApp:
         except ValueError:
             vid_periodic_min = 40
         try:
+            img_flash_threshold = max(1, int(self.var_img_flash_threshold.get().strip()))
+        except ValueError:
+            img_flash_threshold = 50
+        try:
+            raw_dur = float(self.var_img_flash_duration.get().strip())
+            img_flash_duration = max(0.5, min(300.0, raw_dur))
+            if img_flash_duration.is_integer():
+                img_flash_duration = int(img_flash_duration)
+        except ValueError:
+            img_flash_duration = 5
+        try:
+            img_flash_cooldown = max(0, int(self.var_img_flash_cooldown.get().strip()))
+        except ValueError:
+            img_flash_cooldown = 10
+        try:
             sched_min = max(5, int(self.var_sched_restart_min.get().strip()))
         except ValueError:
             sched_min = 30
@@ -1894,6 +2235,14 @@ class TikTokAutoRestartApp:
                 "video_source_name": self.var_video_source_name.get().strip(),
                 "video_periodic_switch_enabled": bool(self.var_video_periodic_enabled.get()),
                 "video_periodic_interval_min": vid_periodic_min,
+                "video_switch_on_end_enabled": bool(self.var_video_switch_on_end.get()),
+                "hidden_image_enabled": bool(self.var_hidden_image_enabled.get()),
+                "hidden_image_library_dir": self.var_hidden_image_dir.get().strip(),
+                "hidden_image_source_name": self.var_hidden_image_source_name.get().strip(),
+                "image_flash_on_viewers_enabled": bool(self.var_img_flash_enabled.get()),
+                "image_flash_viewer_threshold": img_flash_threshold,
+                "image_flash_duration_sec": img_flash_duration,
+                "image_flash_cooldown_min": img_flash_cooldown,
                 "auto_chat_enabled": bool(self.var_chat_enabled.get()),
                 "auto_chat_greeting_enabled": bool(self.var_chat_greeting_enabled.get()),
                 "auto_chat_greetings": greetings,
@@ -1916,6 +2265,7 @@ class TikTokAutoRestartApp:
         self.lbl_chat_msg_count.configure(text=f"Đang có: {len(chat_messages)} câu")
         self.lbl_title_count.configure(text=f"Đang có: {len(live_titles)} tiêu đề")
         self._refresh_video_summary_ui()
+        self._refresh_hidden_image_summary_ui()
         self._refresh_title_summary_ui()
         if hasattr(self, "multi_profile_ctrl"):
             self.multi_profile_ctrl.follower_goals.clear_profile(f"p_{self.active_profile_id}")
@@ -2027,6 +2377,7 @@ class TikTokAutoRestartApp:
         self.ipc_dir.mkdir(parents=True, exist_ok=True)
         self.config_path = self.ipc_dir / "config.json"
         self.video_state_path = self.ipc_dir / "video_state.json"
+        self.image_state_path = self.ipc_dir / "image_state.json"
         self.title_state_path = self.ipc_dir / "title_state.json"
         self.watcher = LogWatcher(
             ipc_dir=self.ipc_dir,
@@ -2076,6 +2427,14 @@ class TikTokAutoRestartApp:
             self.var_video_dir.set(str(cfg.get("video_library_dir", "")))
             self.var_video_periodic_enabled.set(bool(cfg.get("video_periodic_switch_enabled", False)))
             self.var_video_periodic_min.set(str(cfg.get("video_periodic_interval_min", 40)))
+            self.var_video_switch_on_end.set(bool(cfg.get("video_switch_on_end_enabled", True)))
+            self.var_hidden_image_enabled.set(bool(cfg.get("hidden_image_enabled", False)))
+            self.var_hidden_image_dir.set(str(cfg.get("hidden_image_library_dir", "")))
+            self.var_hidden_image_source_name.set(str(cfg.get("hidden_image_source_name", "")))
+            self.var_img_flash_enabled.set(bool(cfg.get("image_flash_on_viewers_enabled", False)))
+            self.var_img_flash_threshold.set(str(cfg.get("image_flash_viewer_threshold", 50)))
+            self.var_img_flash_duration.set(str(cfg.get("image_flash_duration_sec", 5)))
+            self.var_img_flash_cooldown.set(str(cfg.get("image_flash_cooldown_min", 10)))
             # Auto-Chat per-profile fields
             self.var_chat_enabled.set(bool(cfg.get("auto_chat_enabled", False)))
             self.var_chat_greeting_enabled.set(bool(cfg.get("auto_chat_greeting_enabled", True)))
@@ -2111,6 +2470,7 @@ class TikTokAutoRestartApp:
         self._last_event_sig = None
         self._last_proc_check_ts = 0.0
         self._refresh_video_summary_ui()
+        self._refresh_hidden_image_summary_ui()
         self._refresh_title_summary_ui()
 
     def _on_edit_active_profile_click(self):
@@ -2534,6 +2894,26 @@ class TikTokAutoRestartApp:
             self.lbl_restarts.configure(
                 text=f"🔁 Tổng lần phát lại: {state.get('restart_count_total', 0)} (Trong 1h qua: {state.get('restarts_last_hour', 0)})"
             )
+            if hasattr(self, "lbl_live_viewers"):
+                ls_main = state.get("live_stats") if isinstance(state.get("live_stats"), dict) else {}
+                v_raw = ls_main.get("viewers")
+                p_raw = ls_main.get("peak_viewers")
+                if self._active_is_live and v_raw is not None and not isinstance(v_raw, bool):
+                    try:
+                        v_num = max(0, int(v_raw))
+                        peak_part = ""
+                        if p_raw is not None and not isinstance(p_raw, bool):
+                            p_num = max(v_num, int(p_raw))
+                            if p_num > 0:
+                                peak_part = f" (Đỉnh: {p_num:,})"
+                        self.lbl_live_viewers.configure(
+                            text=f"👁 Đang xem: {v_num:,}{peak_part}",
+                            fg="#00f2ea",
+                        )
+                    except (TypeError, ValueError):
+                        self.lbl_live_viewers.configure(text="👁 Đang xem: --", fg="#9ea4b8")
+                else:
+                    self.lbl_live_viewers.configure(text="👁 Đang xem: --", fg="#9ea4b8")
 
             last_ts = state.get("last_updated_ts", 0)
             age_sec = (time.time() * 1000 - last_ts) / 1000.0 if last_ts else 9999
@@ -2559,7 +2939,35 @@ class TikTokAutoRestartApp:
             if now_vid_ts - self._last_video_summary_ts >= 3.0:
                 self._last_video_summary_ts = now_vid_ts
                 self._refresh_video_summary_ui(state)
+                self._refresh_hidden_image_summary_ui()
                 self._refresh_title_summary_ui(state)
+
+            if hasattr(self, "lbl_img_flash_status"):
+                fl_showing = bool(state.get("image_flash_showing"))
+                fl_cnt = int(state.get("image_flash_count") or 0)
+                fl_cd_until = int(state.get("image_flash_cooldown_until_ts") or 0)
+                now_ms = int(time.time() * 1000)
+                if fl_showing:
+                    self.lbl_img_flash_status.configure(
+                        text=f"✨ Đang HIỆN ảnh trên màn hình LIVE... (Đã bật: {fl_cnt} lần)",
+                        fg="#00e676",
+                    )
+                elif fl_cd_until > now_ms:
+                    rem_s = max(0, (fl_cd_until - now_ms) // 1000)
+                    fm, fs = divmod(rem_s, 60)
+                    self.lbl_img_flash_status.configure(
+                        text=f"⏳ Đang nghỉ chống trùng ảnh: còn {fm}p {fs:02d}s | Đã bật: {fl_cnt} lần",
+                        fg="#ffb800",
+                    )
+                elif self.config.get("image_flash_on_viewers_enabled"):
+                    thr = self.config.get("image_flash_viewer_threshold", 50)
+                    dur_s = self.config.get("image_flash_duration_sec", 5)
+                    self.lbl_img_flash_status.configure(
+                        text=f"👁 Đang canh mốc ≥ {thr} mắt xem -> Hiện ảnh {dur_s}s | Đã bật: {fl_cnt} lần",
+                        fg="#00f2ea",
+                    )
+                else:
+                    self.lbl_img_flash_status.configure(text="", fg="#9ea4b8")
 
             next_vid_ts = state.get("next_video_switch_at_ts", 0) or 0
             if next_vid_ts > 0 and status == "LIVE":
