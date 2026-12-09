@@ -23,6 +23,13 @@ from core.channel_info import (
     sanitize_follower_target,
 )
 from core.clone_manager import CloneManager, StudioProfile
+from core.fleet_ops import (
+    AutoMinimizeTracker,
+    RamWatchdogTracker,
+    format_ram_mb,
+    merge_profile_config_preset,
+    run_staggered_batch_live,
+)
 from core.manager_core import (
     append_event_log,
     atomic_write_json,
@@ -43,6 +50,7 @@ from core.violation_stats import (
 )
 from core.window_manager import (
     hide_floating_overlays,
+    minimize_studio_windows,
     restore_hidden_overlays,
     set_studio_windows_notifications,
     tile_studio_windows,
@@ -456,6 +464,190 @@ class TimerDialog(tk.Toplevel):
         self.destroy()
 
 
+class SyncConfigDialog(tk.Toplevel):
+    """Modal dialog to copy selected config groups from the active profile to other profiles."""
+
+    def __init__(
+        self,
+        parent: tk.Misc,
+        source_label: str,
+        target_profiles: list[tuple[int, str]],
+    ) -> None:
+        super().__init__(parent)
+        self.title("📋 Đồng bộ cấu hình sang Profile khác")
+        self.geometry("540x480")
+        self.resizable(False, False)
+        self.configure(bg=C_BG)
+        self.transient(parent)
+        self.grab_set()
+        self.result: dict[str, Any] | None = None
+
+        tk.Label(
+            self,
+            text=f"Nguồn cấu hình: {source_label}",
+            bg=C_BG,
+            fg=C_SEL,
+            font=("Segoe UI", 10, "bold"),
+            anchor=tk.W,
+        ).pack(fill=tk.X, padx=16, pady=(14, 4))
+
+        tk.Label(
+            self,
+            text="Chọn nhóm cài đặt muốn sao chép:",
+            bg=C_BG,
+            fg=C_TEXT,
+            font=("Segoe UI", 9, "bold"),
+            anchor=tk.W,
+        ).pack(fill=tk.X, padx=16, pady=(4, 4))
+
+        self.var_core = tk.BooleanVar(value=True)
+        self.var_chat_titles = tk.BooleanVar(value=True)
+        self.var_follower_goal = tk.BooleanVar(value=False)
+        self.var_media_dirs = tk.BooleanVar(value=False)
+
+        opts_box = tk.Frame(self, bg=C_CARD, padx=10, pady=8)
+        opts_box.pack(fill=tk.X, padx=16, pady=(0, 8))
+
+        for var, txt, fg in (
+            (self.var_core, "⚡ Auto-Restart, Tối ưu Hiệu năng, RAM Watchdog, Thu gọn & Mốc mắt xem", C_TEXT),
+            (self.var_chat_titles, "💬 Auto-Chat, Tiêu đề LIVE & Chữ Chạy (Marquee)", C_TEXT),
+            (self.var_follower_goal, "🎯 Mục tiêu Follow tự dừng LIVE", "#00e676"),
+            (self.var_media_dirs, "🎬 Đường dẫn thư mục Kho Video & Kho Ảnh (thường nên để riêng từng acc)", "#ffb800"),
+        ):
+            tk.Checkbutton(
+                opts_box,
+                text=txt,
+                variable=var,
+                bg=C_CARD,
+                fg=fg,
+                selectcolor=C_INNER,
+                activebackground=C_CARD,
+                activeforeground=fg,
+                font=("Segoe UI", 8, "bold"),
+                anchor=tk.W,
+                wraplength=475,
+                justify=tk.LEFT,
+            ).pack(fill=tk.X, pady=2)
+
+        hdr_t = tk.Frame(self, bg=C_BG)
+        hdr_t.pack(fill=tk.X, padx=16, pady=(4, 4))
+        tk.Label(
+            hdr_t,
+            text="Chọn các Profile nhận cấu hình:",
+            bg=C_BG,
+            fg=C_TEXT,
+            font=("Segoe UI", 9, "bold"),
+        ).pack(side=tk.LEFT)
+
+        self._target_vars: list[tuple[int, tk.BooleanVar]] = []
+
+        def _set_all(val: bool) -> None:
+            for _, v in self._target_vars:
+                v.set(val)
+
+        tk.Button(
+            hdr_t,
+            text="Bỏ chọn",
+            command=lambda: _set_all(False),
+            bg=C_BORDER,
+            fg=C_SUB,
+            relief=tk.FLAT,
+            padx=6,
+            pady=1,
+            cursor="hand2",
+            font=("Segoe UI", 8),
+        ).pack(side=tk.RIGHT, padx=(4, 0))
+        tk.Button(
+            hdr_t,
+            text="Chọn hết",
+            command=lambda: _set_all(True),
+            bg=C_BORDER,
+            fg=C_SEL,
+            relief=tk.FLAT,
+            padx=6,
+            pady=1,
+            cursor="hand2",
+            font=("Segoe UI", 8),
+        ).pack(side=tk.RIGHT)
+
+        list_box = tk.Frame(self, bg=C_CARD, padx=10, pady=6)
+        list_box.pack(fill=tk.BOTH, expand=True, padx=16, pady=(0, 6))
+
+        canvas = tk.Canvas(list_box, bg=C_CARD, highlightthickness=0, bd=0, height=130)
+        sb = ttk.Scrollbar(list_box, orient=tk.VERTICAL, command=canvas.yview)
+        inner = tk.Frame(canvas, bg=C_CARD)
+        canvas.configure(yscrollcommand=sb.set)
+        canvas.pack(side=tk.LEFT, fill=tk.BOTH, expand=True)
+        sb.pack(side=tk.RIGHT, fill=tk.Y)
+        canvas.create_window((0, 0), window=inner, anchor="nw")
+        inner.bind("<Configure>", lambda _e: canvas.configure(scrollregion=canvas.bbox("all")))
+
+        for pid, lbl in target_profiles:
+            v = tk.BooleanVar(value=True)
+            self._target_vars.append((pid, v))
+            tk.Checkbutton(
+                inner,
+                text=lbl,
+                variable=v,
+                bg=C_CARD,
+                fg=C_TEXT,
+                selectcolor=C_INNER,
+                activebackground=C_CARD,
+                activeforeground="#ffffff",
+                font=("Segoe UI", 9),
+                anchor=tk.W,
+            ).pack(fill=tk.X, pady=1)
+
+        tk.Label(
+            self,
+            text="🔒 Proxy riêng và dữ liệu đăng nhập của từng Profile luôn được giữ nguyên.",
+            bg=C_BG,
+            fg=C_SUB,
+            font=("Segoe UI", 8, "italic"),
+            anchor=tk.W,
+        ).pack(fill=tk.X, padx=16, pady=(0, 6))
+
+        btns = tk.Frame(self, bg=C_BG)
+        btns.pack(fill=tk.X, padx=16, pady=(0, 12))
+        tk.Button(
+            btns,
+            text="✅ Áp dụng đồng bộ",
+            command=self._ok,
+            bg=C_GREEN,
+            fg="#ffffff",
+            relief=tk.FLAT,
+            padx=14,
+            pady=6,
+            cursor="hand2",
+            font=("Segoe UI", 9, "bold"),
+        ).pack(side=tk.RIGHT, padx=(8, 0))
+        tk.Button(
+            btns,
+            text="Hủy",
+            command=self.destroy,
+            bg=C_BORDER,
+            fg=C_TEXT,
+            relief=tk.FLAT,
+            padx=12,
+            pady=6,
+            cursor="hand2",
+        ).pack(side=tk.RIGHT)
+
+    def _ok(self) -> None:
+        target_ids = [pid for pid, v in self._target_vars if bool(v.get())]
+        if not target_ids:
+            messagebox.showwarning("Chưa chọn Profile", "Hãy chọn ít nhất 1 Profile đích để đồng bộ.", parent=self)
+            return
+        self.result = {
+            "target_ids": target_ids,
+            "include_core": bool(self.var_core.get()),
+            "include_chat_titles": bool(self.var_chat_titles.get()),
+            "include_follower_goal": bool(self.var_follower_goal.get()),
+            "include_media_dirs": bool(self.var_media_dirs.get()),
+        }
+        self.destroy()
+
+
 class MultiProfileTabController:
     """Manages the persistent Left-Column Profile List in the 2-Column Master-Detail Dashboard."""
 
@@ -470,6 +662,7 @@ class MultiProfileTabController:
         on_apply_config_all: Callable[[], None],
         get_global_config: Callable[[], dict[str, Any]],
         get_preload_files: Callable[[], list[Path]],
+        on_save_active_config: Callable[[], None] | None = None,
     ) -> None:
         self.root = root
         self.parent = parent_frame
@@ -480,6 +673,7 @@ class MultiProfileTabController:
         self.on_apply_config_all = on_apply_config_all
         self.get_global_config = get_global_config
         self.get_preload_files = get_preload_files
+        self.on_save_active_config = on_save_active_config
 
         self.manager = CloneManager()
         self.timers = ShutdownTimers()
@@ -487,12 +681,17 @@ class MultiProfileTabController:
         self.channel_cache = ChannelStatsCache(ttl_seconds=90.0)
         self.follower_goals = FollowerGoalTracker()
         self.violation_tracker = ViolationStatsTracker(app_data_dir() / "violation_history.json")
+        self.ram_watchdog = RamWatchdogTracker(cooldown_sec=1800.0)
+        self.auto_minimize = AutoMinimizeTracker(delay_sec=5.0)
         self.selected_profile_id: int = 0
         self._cards: dict[int, dict[str, Any]] = {}
         self._channel_ids: dict[int, str] = {}
         self._follower_counts: dict[int, int] = {}
         self._is_live_map: dict[int, bool] = {}
+        self._last_profile_states: dict[int, dict[str, Any]] = {}
         self._pending_auto_live: dict[int, threading.Event] = {}
+        self._batch_live_cancel: threading.Event | None = None
+        self._ram_recycling: set[int] = set()
         self._last_vio_log_scan: dict[int, float] = {}
         self._poll_busy = False
         self._closing = False
@@ -588,13 +787,13 @@ class MultiProfileTabController:
             font=("Segoe UI", 9, "bold"),
         ).pack(side=tk.RIGHT)
 
-        # Compact batch toolbar
-        bar = tk.Frame(self.parent, bg=C_CARD, padx=8, pady=5)
-        bar.pack(fill=tk.X, padx=(10, 6), pady=(0, 4))
+        # Compact batch toolbar (Row 1: App lifecycle & Window layout)
+        bar = tk.Frame(self.parent, bg=C_CARD, padx=8, pady=4)
+        bar.pack(fill=tk.X, padx=(10, 6), pady=(0, 2))
 
-        def _b(txt: str, cmd: Callable[[], Any], bg: str, fg: str = "#ffffff") -> tk.Button:
+        def _b(parent_bar: tk.Frame, txt: str, cmd: Callable[[], Any], bg: str, fg: str = "#ffffff") -> tk.Button:
             b = tk.Button(
-                bar,
+                parent_bar,
                 text=txt,
                 command=cmd,
                 bg=bg,
@@ -608,10 +807,11 @@ class MultiProfileTabController:
             b.pack(side=tk.LEFT, padx=(0, 4))
             return b
 
-        _b("▶ Mở hết", self._launch_all_staggered, C_GREEN)
-        _b("⏹ Đóng hết", self._stop_all, C_RED)
-        _b("⊞ Xếp lưới", self._tile_windows, C_BORDER, C_SEL)
-        _b("⌨ Tắt Hotkey", self._disable_hotkeys_all, C_BORDER, C_TEXT)
+        _b(bar, "▶ Mở hết", self._launch_all_staggered, C_GREEN)
+        _b(bar, "⏹ Đóng hết", self._stop_all, C_RED)
+        _b(bar, "⊞ Xếp lưới", self._tile_windows, C_BORDER, C_SEL)
+        _b(bar, "⬇ Thu gọn", self._minimize_all_windows, C_BORDER, C_TEXT)
+        _b(bar, "⌨ Hotkey", self._disable_hotkeys_all, C_BORDER, C_TEXT)
         if not is_admin():
             tk.Button(
                 bar,
@@ -625,6 +825,13 @@ class MultiProfileTabController:
                 cursor="hand2",
                 font=("Segoe UI", 8, "bold"),
             ).pack(side=tk.RIGHT)
+
+        # Compact batch toolbar (Row 2: Fleet LIVE control & Config Sync)
+        bar2 = tk.Frame(self.parent, bg=C_CARD, padx=8, pady=4)
+        bar2.pack(fill=tk.X, padx=(10, 6), pady=(0, 4))
+        _b(bar2, "🔴 LIVE hết", self._start_live_all_staggered, "#fe2c55")
+        _b(bar2, "⏹ Dừng LIVE hết", self._stop_live_all, "#b91c1c")
+        _b(bar2, "📋 Đồng bộ cấu hình", self._open_sync_config_dialog, C_BLUE)
 
         opt = tk.Frame(self.parent, bg=C_BG, padx=10, pady=2)
         opt.pack(fill=tk.X)
@@ -998,6 +1205,9 @@ class MultiProfileTabController:
         threading.Thread(target=_w, daemon=True).start()
 
     def _stop_all(self) -> None:
+        if self._batch_live_cancel is not None:
+            self._batch_live_cancel.set()
+            self._batch_live_cancel = None
         for pid in list(self._pending_auto_live.keys()):
             self._cancel_pending_auto_live(pid)
         for pid in list(self.timers.active_ids()):
@@ -1010,6 +1220,227 @@ class MultiProfileTabController:
                 self.root.after(0, lambda: self._set_status(f"Đã đóng toàn bộ TikTok LIVE Studio ({cnt} tiến trình)."))
 
         threading.Thread(target=_w, daemon=True).start()
+
+    def _minimize_all_windows(self) -> None:
+        cnt = minimize_studio_windows()
+        if cnt > 0:
+            self._set_status(f"⬇ Đã thu gọn {cnt} cửa sổ TikTok LIVE Studio xuống thanh tác vụ.")
+        else:
+            self._set_status("Không có cửa sổ TikTok LIVE Studio nào đang hiển thị để thu gọn.")
+
+    def _profile_label(self, p_id: int) -> str:
+        if int(p_id) == 0:
+            return "🏠 Studio Gốc (Mặc định)"
+        prof = self.manager.get_profile(int(p_id))
+        return f"#{prof.id} {prof.name}" if prof else f"Profile #{p_id}"
+
+    def _start_live_all_staggered(self) -> None:
+        if self._batch_live_cancel is not None:
+            self._batch_live_cancel.set()
+        all_ids = [0] + [p.id for p in self.manager.profiles]
+        eligible: list[int] = []
+        skipped = 0
+        for pid in all_ids:
+            if self._is_live_map.get(pid, False):
+                skipped += 1
+                continue
+            st = self._last_profile_states.get(pid) or {}
+            status_str = str(st.get("status") or "IDLE").upper()
+            if status_str in ("PAUSED_GOAL", "PAUSED_FATAL", "PAUSED_BREAKER"):
+                skipped += 1
+                continue
+            eligible.append(pid)
+
+        if not eligible:
+            self._set_status("Tất cả Profile hợp lệ hiện đã LIVE (hoặc đang tạm dừng bảo vệ/đủ mục tiêu).")
+            return
+
+        sel_cfg = safe_read_json(self._profile_ipc_dir(self.selected_profile_id) / "config.json", default={})
+        g_cfg = dict(self.get_global_config() or {})
+        raw_stagger = sel_cfg.get("batch_start_stagger_sec", g_cfg.get("batch_start_stagger_sec", 15))
+        try:
+            stagger_sec = max(3.0, min(120.0, float(raw_stagger)))
+        except (TypeError, ValueError):
+            stagger_sec = 15.0
+
+        cancel_ev = threading.Event()
+        self._batch_live_cancel = cancel_ev
+        stagger_lbl = int(stagger_sec) if stagger_sec.is_integer() else round(stagger_sec, 1)
+        self._set_status(
+            f"🔴 Bắt đầu Phát LIVE giãn cách {len(eligible)} Profile (cách nhau {stagger_lbl}s"
+            + (f", bỏ qua {skipped}" if skipped else "")
+            + ")..."
+        )
+
+        def _dispatch_one(pid: int) -> tuple[bool, str]:
+            lbl = self._profile_label(pid)
+            if self._closing or cancel_ev.is_set():
+                return False, f"Đã hủy '{lbl}'"
+            done = threading.Event()
+
+            def _run_on_ui() -> None:
+                try:
+                    if not self._closing and not cancel_ev.is_set():
+                        self.start_live_or_launch(pid)
+                finally:
+                    done.set()
+
+            try:
+                self.root.after(0, _run_on_ui)
+                done.wait(timeout=5.0)
+                return True, f"Đã kích hoạt Phát LIVE cho '{lbl}'"
+            except Exception as exc:
+                return False, f"Lỗi kích hoạt '{lbl}': {exc}"
+
+        def _worker() -> None:
+            try:
+                run_staggered_batch_live(
+                    profile_ids=eligible,
+                    start_one_fn=_dispatch_one,
+                    stagger_sec=stagger_sec,
+                    cancel_event=cancel_ev,
+                    on_progress=lambda i, tot, _pid, _ok, msg: (
+                        None
+                        if self._closing
+                        else self.root.after(0, lambda m=f"🔴 [{i}/{tot}] {msg}": self._set_status(m))
+                    ),
+                )
+                if not self._closing:
+                    final_msg = (
+                        "⏹ Đã hủy hàng đợi Phát LIVE hàng loạt."
+                        if cancel_ev.is_set()
+                        else f"✅ Đã gửi lệnh Phát LIVE giãn cách cho {len(eligible)} Profile!"
+                    )
+                    self.root.after(0, lambda m=final_msg: self._set_status(m))
+            finally:
+                if self._batch_live_cancel is cancel_ev:
+                    self._batch_live_cancel = None
+
+        threading.Thread(target=_worker, daemon=True).start()
+
+    def _stop_live_all(self) -> None:
+        if self._batch_live_cancel is not None:
+            self._batch_live_cancel.set()
+            self._batch_live_cancel = None
+        for pid in list(self._pending_auto_live.keys()):
+            self._cancel_pending_auto_live(pid)
+
+        all_ids = [0] + [p.id for p in self.manager.profiles]
+        stopped = 0
+        for pid in all_ids:
+            st = self._last_profile_states.get(pid) or {}
+            status_str = str(st.get("status") or "IDLE").upper()
+            if self._is_live_map.get(pid, False) or status_str in ("LIVE", "STARTING", "WAITING_COOLDOWN", "STOPPING"):
+                self._send_cmd(pid, "STOP_LIVE")
+                stopped += 1
+        if stopped > 0:
+            self._set_status(f"⏹ Đã gửi lệnh Dừng LIVE cho {stopped} Profile (giữ nguyên cửa sổ Studio).")
+        else:
+            self._set_status("⏹ Đã hủy hàng đợi LIVE — hiện không có Profile nào đang phát LIVE.")
+
+    def _open_sync_config_dialog(self) -> None:
+        if callable(self.on_save_active_config):
+            try:
+                self.on_save_active_config()
+            except Exception:
+                pass
+        src_pid = int(self.selected_profile_id)
+        src_label = self._profile_label(src_pid)
+        all_ids = [0] + [p.id for p in self.manager.profiles]
+        targets = [(pid, self._profile_label(pid)) for pid in all_ids if pid != src_pid]
+        if not targets:
+            messagebox.showinfo("Đồng bộ cấu hình", "Chưa có Profile nào khác để đồng bộ. Hãy bấm '＋ Thêm Profile' trước.")
+            return
+
+        dlg = SyncConfigDialog(self.root, src_label, targets)
+        self.root.wait_window(dlg)
+        if not dlg.result:
+            return
+
+        src_cfg = default_config()
+        saved_src = safe_read_json(self._profile_ipc_dir(src_pid) / "config.json", default=None)
+        if saved_src:
+            src_cfg.update(saved_src)
+
+        applied = 0
+        for tid in dlg.result["target_ids"]:
+            t_ipc = self._profile_ipc_dir(tid)
+            t_cfg_path = t_ipc / "config.json"
+            t_cfg = default_config()
+            saved_t = safe_read_json(t_cfg_path, default=None)
+            if saved_t:
+                t_cfg.update(saved_t)
+            merged = merge_profile_config_preset(
+                src_cfg,
+                t_cfg,
+                include_core=bool(dlg.result["include_core"]),
+                include_chat_titles=bool(dlg.result["include_chat_titles"]),
+                include_follower_goal=bool(dlg.result["include_follower_goal"]),
+                include_media_dirs=bool(dlg.result["include_media_dirs"]),
+            )
+            atomic_write_json(t_cfg_path, merged)
+            applied += 1
+
+        self.refresh_video_badges()
+        self._set_status(f"📋 Đã đồng bộ cấu hình từ '{src_label}' sang {applied} Profile thành công!")
+
+    def _recycle_profile_for_ram(
+        self,
+        p_id: int,
+        label: str,
+        ipc_dir: Path,
+        logs_dir: Path,
+        hit: dict[str, Any],
+    ) -> None:
+        pid = int(p_id)
+        if pid in self._ram_recycling:
+            return
+        self._ram_recycling.add(pid)
+        was_live_or_cd = str(hit.get("status") or "").upper() in ("LIVE", "WAITING_COOLDOWN", "STOPPING")
+        crit_txt = "KHẨN CẤP" if hit.get("critical") else "AN TOÀN"
+        ram_txt = format_ram_mb(float(hit.get("ram_mb") or 0.0))
+        lim_mb = int(hit.get("limit_mb") or 2500)
+        append_event_log(
+            ipc_dir,
+            "RAM_WATCHDOG_RECYCLE",
+            f"🧹 [RAM Watchdog - {crit_txt}] '{label}' đạt {ram_txt} (>= {lim_mb} MB) -> Đang đóng & mở lại Studio sạch RAM...",
+            hit,
+        )
+        if not self._closing:
+            self.root.after(
+                0,
+                lambda: self._set_status(
+                    f"🧹 [RAM Watchdog] '{label}' đạt {ram_txt} -> Đang tự khởi động lại sạch RAM..."
+                ),
+            )
+
+        def _worker() -> None:
+            try:
+                if str(hit.get("status") or "").upper() == "LIVE":
+                    self.monitor.get_watcher(f"p_{pid}", label, ipc_dir, logs_dir).issue_command("STOP_LIVE")
+                    time.sleep(2.5)
+                if pid == 0:
+                    self.manager.stop_original_studio()
+                else:
+                    self.manager.stop_profile(pid)
+                time.sleep(2.5)
+                if self._closing:
+                    return
+                if was_live_or_cd:
+                    self.root.after(0, lambda: self.start_live_or_launch(pid))
+                else:
+                    if pid == 0:
+                        self.manager.launch_original_studio()
+                    else:
+                        self.manager.launch_profile(pid)
+                    self.root.after(
+                        0,
+                        lambda: self._set_status(f"🧹 [RAM Watchdog] Đã mở lại sạch RAM cho '{label}'."),
+                    )
+            finally:
+                self._ram_recycling.discard(pid)
+
+        threading.Thread(target=_worker, daemon=True).start()
 
     def _open_original(self) -> None:
         threading.Thread(
@@ -1386,7 +1817,7 @@ class MultiProfileTabController:
             for due_id in self.timers.pop_due(now):
                 self.manager.stop_profile(due_id)
 
-            orig_running, running_ids = self.manager.get_running_status_snapshot()
+            orig_running, running_ids, ram_map, pid_map = self.manager.get_running_status_details()
             states: dict[int, dict[str, Any]] = {}
             cfgs: dict[int, dict[str, Any]] = {}
             vio_summaries: dict[int, dict[str, Any]] = {}
@@ -1415,10 +1846,55 @@ class MultiProfileTabController:
                     prof.id, prof.ipc_dir, prof.logs_dir, states[prof.id], now
                 )
 
+            # Evaluate Auto-Minimize on LIVE & RAM Watchdog per profile
+            profile_meta_rows: list[tuple[int, str, Path, Path, bool]] = [
+                (0, "Studio Gốc", ipc0, logs0, orig_running)
+            ] + [
+                (p.id, p.name, p.ipc_dir, p.logs_dir, p.id in running_ids)
+                for p in list(self.manager.profiles)
+            ]
+            for pid_row, lbl_row, ipc_row, logs_row, is_run_row in profile_meta_rows:
+                st_row = states.get(pid_row) or {}
+                cfg_row = cfgs.get(pid_row) or {}
+                ar_st = str(st_row.get("status") or "IDLE").upper()
+                live_row = is_run_row and (ar_st == "LIVE" or bool(st_row.get("is_live")))
+
+                if self.auto_minimize.evaluate(
+                    pid_row,
+                    is_live=live_row,
+                    enabled=bool(cfg_row.get("auto_minimize_on_live", False)),
+                    now=now,
+                ):
+                    target_pids = pid_map.get(pid_row)
+                    if target_pids:
+                        cnt_min = minimize_studio_windows(target_pids)
+                        if cnt_min > 0:
+                            append_event_log(
+                                ipc_row,
+                                "AUTO_MINIMIZED_ON_LIVE",
+                                f"⬇ Đã tự động thu gọn cửa sổ '{lbl_row}' sau 5s lên LIVE để nhẹ máy.",
+                                {"minimized": cnt_min},
+                            )
+
+                if is_run_row and pid_row not in self._ram_recycling:
+                    hit_ram = self.ram_watchdog.evaluate(
+                        pid_row,
+                        ram_mb=ram_map.get(pid_row, 0.0),
+                        status=ar_st,
+                        enabled=bool(cfg_row.get("ram_watchdog_enabled", False)),
+                        limit_mb=int(cfg_row.get("ram_watchdog_limit_mb", 2500) or 2500),
+                        now=now,
+                    )
+                    if hit_ram:
+                        self._recycle_profile_for_ram(pid_row, lbl_row, ipc_row, logs_row, hit_ram)
+
             if not self._closing:
                 try:
                     self.root.after(
-                        0, lambda: self._apply_poll_ui(now, orig_running, running_ids, states, cfgs, vio_summaries)
+                        0,
+                        lambda: self._apply_poll_ui(
+                            now, orig_running, running_ids, states, cfgs, vio_summaries, ram_map
+                        ),
                     )
                 except (tk.TclError, RuntimeError):
                     pass
@@ -1433,25 +1909,34 @@ class MultiProfileTabController:
         states: dict[int, dict[str, Any]],
         cfgs: dict[int, dict[str, Any]] | None = None,
         vio_summaries: dict[int, dict[str, Any]] | None = None,
+        ram_map: dict[int, float] | None = None,
     ) -> None:
         if self._closing:
             return
         cfgs = cfgs or {}
         vio_summaries = vio_summaries or {}
+        ram_map = ram_map or {}
+        self._last_profile_states = dict(states or {})
         total_live_viewers = 0
         any_live_viewers = False
         for pid, wd in self._cards.items():
             is_run = orig_running if pid == 0 else (pid in running_ids)
-            wd["lbl_run"].configure(
-                text="● Đang chạy" if is_run else "○ Đã tắt",
-                fg=C_GREEN if is_run else C_SUB,
-            )
+            cfg = cfgs.get(pid) or {}
+            ram_mb = float(ram_map.get(pid, 0.0) or 0.0)
+            ram_str = format_ram_mb(ram_mb) if is_run and ram_mb > 0 else ""
+            if is_run:
+                lim_mb = max(800, int(cfg.get("ram_watchdog_limit_mb", 2500) or 2500))
+                run_fg = C_RED if ram_mb >= lim_mb else (C_AMBER if ram_mb >= lim_mb * 0.85 else C_GREEN)
+                run_txt = f"● Đang chạy • {ram_str}" if ram_str else "● Đang chạy"
+            else:
+                run_fg = C_SUB
+                run_txt = "○ Đã tắt"
+            wd["lbl_run"].configure(text=run_txt, fg=run_fg)
             lbl_vio = wd.get("lbl_vio")
             if lbl_vio is not None:
                 v_txt, v_fg = format_violation_badge(vio_summaries.get(pid))
                 lbl_vio.configure(text=v_txt, fg=v_fg)
             st = states.get(pid) or {}
-            cfg = cfgs.get(pid) or {}
             ar_status = str(st.get("status") or "IDLE")
             is_live_now = ar_status == "LIVE" or bool(st.get("is_live"))
             self._is_live_map[pid] = is_live_now
@@ -1525,4 +2010,9 @@ class MultiProfileTabController:
 
     def shutdown(self) -> None:
         self._closing = True
+        if self._batch_live_cancel is not None:
+            self._batch_live_cancel.set()
+            self._batch_live_cancel = None
+        for pid in list(self._pending_auto_live.keys()):
+            self._cancel_pending_auto_live(pid)
         stop_all_proxy_forwarders()

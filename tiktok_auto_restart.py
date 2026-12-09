@@ -283,6 +283,7 @@ class TikTokAutoRestartApp:
             on_apply_config_all=self._apply_config_to_all_profiles,
             get_global_config=lambda: self.config,
             get_preload_files=lambda: list(self.studio_info.get("preload_files") or []),
+            on_save_active_config=self._save_config_from_ui,
         )
 
         # Prominent per-profile banner at top of Right Pane
@@ -876,6 +877,71 @@ class TikTokAutoRestartApp:
             font=("Segoe UI", 9, "bold"),
             command=self._save_config_from_ui,
         ).pack(side=tk.LEFT)
+
+        row2f = ttk.Frame(card_cfg, style="Card.TFrame")
+        row2f.pack(fill=tk.X, pady=(0, 4))
+        self.var_auto_minimize_on_live = tk.BooleanVar(
+            value=bool(self.config.get("auto_minimize_on_live", False))
+        )
+        tk.Checkbutton(
+            row2f,
+            text="⬇ Tự thu nhỏ Studio sau 5s LIVE",
+            variable=self.var_auto_minimize_on_live,
+            bg="#1b1e2b",
+            fg="#a5b4fc",
+            selectcolor="#262a3b",
+            activebackground="#1b1e2b",
+            activeforeground="#a5b4fc",
+            font=("Segoe UI", 9, "bold"),
+            command=self._save_config_from_ui,
+        ).pack(side=tk.LEFT, padx=(0, 10))
+
+        self.var_ram_watchdog_enabled = tk.BooleanVar(
+            value=bool(self.config.get("ram_watchdog_enabled", False))
+        )
+        tk.Checkbutton(
+            row2f,
+            text="🧹 RAM Watchdog >",
+            variable=self.var_ram_watchdog_enabled,
+            bg="#1b1e2b",
+            fg="#ffb800",
+            selectcolor="#262a3b",
+            activebackground="#1b1e2b",
+            activeforeground="#ffb800",
+            font=("Segoe UI", 9, "bold"),
+            command=self._save_config_from_ui,
+        ).pack(side=tk.LEFT, padx=(0, 2))
+
+        self.var_ram_watchdog_limit_mb = tk.StringVar(
+            value=str(self.config.get("ram_watchdog_limit_mb", 2500))
+        )
+        tk.Entry(
+            row2f,
+            textvariable=self.var_ram_watchdog_limit_mb,
+            width=5,
+            bg="#262a3b",
+            fg="#ffb800",
+            insertbackground="#fff",
+            relief=tk.FLAT,
+            font=("Segoe UI", 9, "bold"),
+        ).pack(side=tk.LEFT, padx=2, ipady=2)
+        ttk.Label(row2f, text="MB").pack(side=tk.LEFT, padx=(2, 10))
+
+        ttk.Label(row2f, text="Giãn cách LIVE hết:").pack(side=tk.LEFT)
+        self.var_batch_start_stagger_sec = tk.StringVar(
+            value=str(self.config.get("batch_start_stagger_sec", 15))
+        )
+        tk.Entry(
+            row2f,
+            textvariable=self.var_batch_start_stagger_sec,
+            width=4,
+            bg="#262a3b",
+            fg="#00f2ea",
+            insertbackground="#fff",
+            relief=tk.FLAT,
+            font=("Segoe UI", 9, "bold"),
+        ).pack(side=tk.LEFT, padx=2, ipady=2)
+        ttk.Label(row2f, text="giây").pack(side=tk.LEFT, padx=(2, 0))
 
         row3 = ttk.Frame(card_cfg, style="Card.TFrame")
         row3.pack(fill=tk.X, pady=(4, 2))
@@ -2279,6 +2345,16 @@ class TikTokAutoRestartApp:
             sched_max = max(sched_min, 40)
         follower_goal_target = sanitize_follower_target(self.var_follower_goal_target.get(), default=1000)
         self.var_follower_goal_target.set(str(follower_goal_target))
+        try:
+            ram_wd_limit = max(800, min(16000, int(self.var_ram_watchdog_limit_mb.get().strip())))
+        except ValueError:
+            ram_wd_limit = 2500
+        self.var_ram_watchdog_limit_mb.set(str(ram_wd_limit))
+        try:
+            batch_stagger_sec = max(3, min(120, int(self.var_batch_start_stagger_sec.get().strip())))
+        except ValueError:
+            batch_stagger_sec = 15
+        self.var_batch_start_stagger_sec.set(str(batch_stagger_sec))
 
         greetings = parse_greeting_list(self.var_chat_greetings.get())
         chat_messages = parse_comment_lines(self.txt_chat_messages.get("1.0", tk.END))
@@ -2310,6 +2386,10 @@ class TikTokAutoRestartApp:
                 "enable_auto_post_before_live": bool(self.var_enable_auto_post.get()),
                 "auto_disable_preview_on_live": bool(self.var_auto_disable_preview.get()),
                 "optimize_media_hw_decode": bool(self.var_optimize_hw_decode.get()),
+                "auto_minimize_on_live": bool(self.var_auto_minimize_on_live.get()),
+                "ram_watchdog_enabled": bool(self.var_ram_watchdog_enabled.get()),
+                "ram_watchdog_limit_mb": ram_wd_limit,
+                "batch_start_stagger_sec": batch_stagger_sec,
                 "scheduled_restart_enabled": bool(self.var_sched_restart_enabled.get()),
                 "scheduled_restart_min_min": sched_min,
                 "scheduled_restart_max_min": sched_max,
@@ -2514,6 +2594,10 @@ class TikTokAutoRestartApp:
             self.var_enable_auto_post.set(bool(cfg.get("enable_auto_post_before_live", True)))
             self.var_auto_disable_preview.set(bool(cfg.get("auto_disable_preview_on_live", False)))
             self.var_optimize_hw_decode.set(bool(cfg.get("optimize_media_hw_decode", True)))
+            self.var_auto_minimize_on_live.set(bool(cfg.get("auto_minimize_on_live", False)))
+            self.var_ram_watchdog_enabled.set(bool(cfg.get("ram_watchdog_enabled", False)))
+            self.var_ram_watchdog_limit_mb.set(str(cfg.get("ram_watchdog_limit_mb", 2500)))
+            self.var_batch_start_stagger_sec.set(str(cfg.get("batch_start_stagger_sec", 15)))
             self.var_sched_restart_enabled.set(bool(cfg.get("scheduled_restart_enabled", False)))
             self.var_sched_restart_min.set(str(cfg.get("scheduled_restart_min_min", 30)))
             self.var_sched_restart_max.set(str(cfg.get("scheduled_restart_max_min", 40)))
@@ -2590,16 +2674,7 @@ class TikTokAutoRestartApp:
         self._save_config_from_ui()
         if not hasattr(self, "multi_profile_ctrl"):
             return
-        base_ipc, _ = self.multi_profile_ctrl._default_ipc_and_logs()
-        atomic_write_json(base_ipc / "config.json", dict(self.config))
-        count = 1
-        for prof in self.multi_profile_ctrl.manager.profiles:
-            atomic_write_json(prof.ipc_dir / "config.json", dict(self.config))
-            count += 1
-        messagebox.showinfo(
-            "Đã đồng bộ cấu hình",
-            f"Đã áp dụng cấu hình hiện tại (Auto-Restart, Video, Tiêu đề, Chat, Telegram) cho tất cả {count} Studio!",
-        )
+        self.multi_profile_ctrl._open_sync_config_dialog()
 
     def _on_close_window(self):
         try:

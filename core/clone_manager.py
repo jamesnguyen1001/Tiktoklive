@@ -18,6 +18,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Callable
 
+from core.fleet_ops import aggregate_studio_processes
 from core.manager_core import discover_tiktok_studio_paths
 from core.paths import (
     app_data_dir,
@@ -64,12 +65,12 @@ def _is_studio_proc_name(name: str) -> bool:
 
 
 def _list_studio_processes() -> list[dict[str, Any]]:
-    """Single-pass query returning [{pid, name, cmdline, exe}] for all TikTok LIVE Studio processes."""
+    """Single-pass query returning [{pid, name, cmdline, exe, working_set_bytes}] for all TikTok LIVE Studio processes."""
     if os.name != "nt":
         return []
     ps_cmd = (
         "Get-CimInstance Win32_Process -Filter \"Name LIKE 'TikTok LIVE Studio%'\" "
-        "| Select-Object ProcessId,Name,CommandLine,ExecutablePath | ConvertTo-Json -Compress"
+        "| Select-Object ProcessId,Name,CommandLine,ExecutablePath,WorkingSetSize | ConvertTo-Json -Compress"
     )
     try:
         res = subprocess.run(
@@ -92,12 +93,17 @@ def _list_studio_processes() -> list[dict[str, Any]]:
             pid = int(row.get("ProcessId") or 0)
             if pid <= 0:
                 continue
+            try:
+                ws = max(0, int(row.get("WorkingSetSize") or 0))
+            except (TypeError, ValueError):
+                ws = 0
             items.append(
                 {
                     "pid": pid,
                     "name": str(row.get("Name") or ""),
                     "cmdline": str(row.get("CommandLine") or ""),
                     "exe": str(row.get("ExecutablePath") or ""),
+                    "working_set_bytes": ws,
                 }
             )
         return items
@@ -372,35 +378,29 @@ class CloneManager:
         self.save()
         return cand
 
-    def get_running_status_snapshot(self) -> tuple[bool, set[int]]:
-        """Single fast pass over OS processes returning (original_running, running_profile_ids)."""
-        running_ids: set[int] = set()
+    def get_running_status_details(self) -> tuple[bool, set[int], dict[int, float], dict[int, set[int]]]:
+        """Single fast pass over OS processes returning (original_running, running_ids, ram_mb_map, pid_map)."""
+        tracked_running: set[int] = set()
         for pid_key, proc in list(self._processes.items()):
             if proc.poll() is None:
-                running_ids.add(pid_key)
+                tracked_running.add(pid_key)
             else:
                 self._processes.pop(pid_key, None)
 
-        orig_running = False
-        profile_matchers = [
-            (p.id, p.cloned_exe_name.lower(), _norm(p.user_data_dir).lower())
-            for p in self.profiles
-        ]
+        orig_running, running_ids, ram_map, pid_map = aggregate_studio_processes(
+            _list_studio_processes(),
+            self.profiles,
+        )
+        running_ids.update(tracked_running)
+        for pid_key in tracked_running:
+            proc = self._processes.get(pid_key)
+            if proc is not None and getattr(proc, "pid", None):
+                pid_map.setdefault(pid_key, set()).add(int(proc.pid))
+        return orig_running, running_ids, ram_map, pid_map
 
-        for proc_info in _list_studio_processes():
-            name_l = proc_info["name"].lower()
-            cmd_l = proc_info["cmdline"].lower()
-            if not _is_studio_proc_name(name_l):
-                continue
-            matched_profile = False
-            for p_id, cloned_l, udir_l in profile_matchers:
-                if name_l == cloned_l or (udir_l and udir_l in cmd_l):
-                    running_ids.add(p_id)
-                    matched_profile = True
-                    break
-            if not matched_profile and "tiktok_profile_" not in name_l and "tiktok_profile_" not in cmd_l:
-                orig_running = True
-
+    def get_running_status_snapshot(self) -> tuple[bool, set[int]]:
+        """Single fast pass over OS processes returning (original_running, running_profile_ids)."""
+        orig_running, running_ids, _, _ = self.get_running_status_details()
         return orig_running, running_ids
 
     def launch_profile(self, p_id: int) -> tuple[bool, str]:

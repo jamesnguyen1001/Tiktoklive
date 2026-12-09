@@ -141,6 +141,28 @@ def tile_studio_windows() -> tuple[int, str]:
     return n, f"Đã xếp {n} cửa sổ TikTok LIVE Studio theo lưới {cols}x{rows}."
 
 
+def minimize_studio_windows(pids: set[int] | None = None) -> int:
+    """Minimize visible TikTok LIVE Studio windows (all, or restricted to specific PIDs)."""
+    if os.name != "nt":
+        return 0
+    wins = tiktok_windows()
+    if not wins:
+        return 0
+    user32 = ctypes.windll.user32
+    SW_MINIMIZE = 6
+    target_pids = {int(x) for x in pids} if pids is not None else None
+    count = 0
+    for w in wins:
+        if target_pids is not None and w.pid not in target_pids:
+            continue
+        try:
+            user32.ShowWindow(w.hwnd, SW_MINIMIZE)
+            count += 1
+        except Exception:
+            pass
+    return count
+
+
 _hidden_overlay_hwnds: set[int] = set()
 
 
