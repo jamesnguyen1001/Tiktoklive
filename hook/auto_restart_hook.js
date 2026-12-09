@@ -277,6 +277,10 @@ function createCoreModule() {
         opts.mainStudioSettleMs !== undefined && Number.isFinite(Number(opts.mainStudioSettleMs))
           ? Math.max(0, Number(opts.mainStudioSettleMs))
           : 1200;
+      this.launchRetryIntervalMs =
+        opts.launchRetryIntervalMs !== undefined && Number.isFinite(Number(opts.launchRetryIntervalMs))
+          ? Math.max(50, Number(opts.launchRetryIntervalMs))
+          : 1200;
       this.ensureVideoBeforeStartFn =
         typeof opts.ensureVideoBeforeStartFn === "function" ? opts.ensureVideoBeforeStartFn : null;
       this.videoPreloadDelayMs =
@@ -1004,7 +1008,7 @@ function createCoreModule() {
           }
           afterMainReady();
         };
-        const mainSafetyTimer = setTimeout(() => finishMain({ ok: true, timeout: true }), 25000);
+        const mainSafetyTimer = setTimeout(() => finishMain({ ok: false, blocked: 'LAUNCH_TIMEOUT', reason: 'Hết thời gian chờ vào giao diện Studio chính.' }), 35000);
         try {
           Promise.resolve(this.enterMainStudioBeforeStartFn())
             .then((res) => {
@@ -2603,15 +2607,38 @@ if (typeof process !== "undefined" && process.versions && process.versions.elect
             function clickLaunchGoLiveButtonFallback() {
               try {
                 if (document.querySelector('[data-testid="main-start-live-button"]')) return false;
+                const isVisibleBtn = (el) => {
+                  if (!el || el.disabled || typeof el.click !== 'function') return false;
+                  if (typeof el.getBoundingClientRect === 'function') {
+                    const r = el.getBoundingClientRect();
+                    if (!r || r.width < 20 || r.height < 15) return false;
+                  }
+                  return true;
+                };
                 const selectors = [
                   'button[class*="go-live-button"]',
                   'button[class*="goLiveButton"]',
                   '[class*="go-live-button"] button',
-                  '[class*="goLiveBtn"] button'
+                  '[class*="goLiveBtn"] button',
+                  '[class*="go-live-button"]'
                 ];
                 for (const sel of selectors) {
-                  const btn = document.querySelector(sel);
-                  if (btn && !btn.disabled && typeof btn.click === 'function') {
+                  const list = typeof document.querySelectorAll === 'function' ? document.querySelectorAll(sel) : [];
+                  for (const btn of list) {
+                    if (isVisibleBtn(btn)) {
+                      btn.click();
+                      return true;
+                    }
+                  }
+                }
+                // Text-based fallback inside Launch plugin container
+                const scopeBtns = typeof document.querySelectorAll === 'function'
+                  ? document.querySelectorAll('[class*="launch-container"] button, [data-plugin-lsrt-scope="launch"] button, [data-plugin-lsrt-scope="launch"] [role="button"]')
+                  : [];
+                for (const btn of scopeBtns) {
+                  if (!isVisibleBtn(btn)) continue;
+                  const txt = String(btn.innerText || btn.textContent || '').trim();
+                  if (/^(go\s*live|phát\s*live|bắt\s*đầu\s*live)/i.test(txt)) {
                     btn.click();
                     return true;
                   }
@@ -2648,6 +2675,9 @@ if (typeof process !== "undefined" && process.versions && process.versions.elect
                 }
 
                 let enteredFromLaunch = false;
+                let attempts = 0;
+                let signalPubs = 0;
+                let domClicks = 0;
                 const curSvc = resolveAppSignalService() || svc;
                 const needsLaunchClick =
                   (mode && mode !== 'MAIN') ||
@@ -2659,23 +2689,30 @@ if (typeof process !== "undefined" && process.versions && process.versions.elect
                     message: 'Phát hiện TikTok LIVE Studio đang ở màn hình khởi động (Go LIVE →) -> Tự động bấm vào giao diện Studio chính...',
                     extra: { mode: mode || 'unknown' }
                   });
-                  let triggered = false;
-                  if (curSvc && curSvc.signal && typeof curSvc.signal.pub === 'function') {
-                    try {
-                      curSvc.signal.pub('intl.ttls.launch.goLiveButtonClick');
-                      triggered = true;
-                    } catch (_) {}
-                  }
-                  if (!triggered) {
-                    clickLaunchGoLiveButtonFallback();
-                  }
 
-                  const mainDeadline = Date.now() + 14000;
-                  let retried = false;
-                  let waitPromise = null;
-                  if (curSvc && curSvc.app && typeof curSvc.app.waitForRealMainPage === 'function') {
-                    waitPromise = Promise.resolve(curSvc.app.waitForRealMainPage()).catch(() => '');
-                  }
+                  const retryIntervalMs =
+                    engine && engine.launchRetryIntervalMs !== undefined && Number.isFinite(Number(engine.launchRetryIntervalMs))
+                      ? Math.max(50, Number(engine.launchRetryIntervalMs))
+                      : 1200;
+                  const tryEnterMainOnce = () => {
+                    attempts += 1;
+                    const sNow = resolveAppSignalService() || curSvc;
+                    if (sNow && sNow.signal && typeof sNow.signal.pub === 'function') {
+                      try {
+                        sNow.signal.pub('intl.ttls.launch.goLiveButtonClick');
+                        signalPubs += 1;
+                      } catch (_) {}
+                    }
+                    if (clickLaunchGoLiveButtonFallback()) {
+                      domClicks += 1;
+                    }
+                  };
+
+                  tryEnterMainOnce();
+                  let lastTryTs = Date.now();
+                  const mainDeadline = Date.now() + 20000;
+                  const pollStepMs = Math.min(250, Math.max(25, Math.floor(retryIntervalMs / 2)));
+
                   while (Date.now() < mainDeadline) {
                     const mNow = await readMainPageMode(resolveAppSignalService() || curSvc);
                     if (mNow === 'MAIN' || document.querySelector('[data-testid="main-start-live-button"]')) {
@@ -2690,20 +2727,19 @@ if (typeof process !== "undefined" && process.versions && process.versions.elect
                         reason: 'TikTok LIVE Studio yêu cầu đăng nhập tài khoản trước khi vào Studio chính.'
                       };
                     }
-                    if (!retried && mainDeadline - Date.now() <= 12000) {
-                      retried = true;
-                      try {
-                        const s2 = resolveAppSignalService() || curSvc;
-                        if (s2 && s2.signal && typeof s2.signal.pub === 'function') {
-                          s2.signal.pub('intl.ttls.launch.goLiveButtonClick');
-                        }
-                      } catch (_) {}
-                      clickLaunchGoLiveButtonFallback();
+                    if (Date.now() - lastTryTs >= retryIntervalMs) {
+                      lastTryTs = Date.now();
+                      tryEnterMainOnce();
                     }
-                    await new Promise((r) => setTimeout(r, 250));
+                    await new Promise((r) => setTimeout(r, pollStepMs));
                   }
-                  if (waitPromise) {
-                    await Promise.race([waitPromise, new Promise((r) => setTimeout(r, 50))]);
+
+                  if (!enteredFromLaunch) {
+                    return {
+                      ok: false,
+                      blocked: 'LAUNCH_TIMEOUT',
+                      reason: 'Không vượt qua được màn hình khởi động (Go LIVE →) sau 20s — hãy kiểm tra quyền LIVE hoặc bấm Go LIVE thủ công.'
+                    };
                   }
                 }
 
@@ -2726,7 +2762,7 @@ if (typeof process !== "undefined" && process.versions && process.versions.elect
                   postToPreload('APPEND_EVENT', {
                     eventType: 'ENTERED_MAIN_STUDIO',
                     message: 'Đã vào giao diện Studio chính thành công -> Chuẩn bị nạp video & Phát LIVE!',
-                    extra: {}
+                    extra: { attempts, signal_pubs: signalPubs, dom_clicks: domClicks }
                   });
                 }
                 return { ok: true, entered: enteredFromLaunch };

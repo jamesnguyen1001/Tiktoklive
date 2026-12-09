@@ -2364,6 +2364,157 @@ class TestHookLogic(unittest.TestCase):
         self.assertEqual(res.returncode, 0, msg=res.stdout + "\n" + res.stderr)
         self.assertIn("VIEWER_IMAGE_FLASH_OK", res.stdout)
 
+    def test_launch_page_delayed_mount_retries_until_entered_and_clicks_visible_btn(self):
+        hook_js = Path(__file__).resolve().parent.parent / "hook" / "auto_restart_hook.js"
+        script = r"""
+        const assert = require('assert');
+        const fs = require('fs');
+        const vm = require('vm');
+        const core = require(process.argv[1]);
+
+        async function runTests() {
+          const src = fs.readFileSync(process.argv[1], 'utf8');
+          const coreMatch = src.match(/function createCoreModule\(\)\s*\{[\s\S]*?\n\}/);
+          const sIdx = src.indexOf('const mainWorldScript = `');
+          const bodyStart = sIdx + 'const mainWorldScript = `'.length;
+          const bodyEnd = src.lastIndexOf('`;');
+          const mainWorldBody = src.slice(bodyStart, bodyEnd)
+            .replace(/\\`/g, '`')
+            .replace(/\\\$\{/g, '${')
+            .replace(/\\\\/g, '\\')
+            .replace('${createCoreModule.toString()}', () => coreMatch[0])
+            .replace('${HOOK_VERSION}', core.HOOK_VERSION);
+
+          // Simulate real-world TikTok Launch page:
+          // - Hidden pinHeader button is always in DOM (width=0, height=0)
+          // - Visible hero "Go LIVE ->" button does NOT appear until 350ms AFTER START_LIVE
+          // - Signal pub is ignored (e.g. plugin hadn't subscribed yet), ONLY clicking the visible hero button enters MAIN!
+          let pageMode = 'LAUNCH';
+          let heroMounted = false;
+          let mainStartBtnMounted = false;
+          let hiddenClicked = 0;
+          let heroClicked = 0;
+          let pubCount = 0;
+          const pubSubCalls = [];
+          const messageListeners = [];
+
+          const hiddenBtn = {
+            disabled: false,
+            innerText: 'Go LIVE',
+            getBoundingClientRect: () => ({ width: 0, height: 0 }),
+            click: () => { hiddenClicked += 1; }
+          };
+          const heroBtn = {
+            disabled: false,
+            innerText: 'Go LIVE',
+            getBoundingClientRect: () => ({ width: 220, height: 52 }),
+            click: () => {
+              heroClicked += 1;
+              heroBtn.disabled = true;
+              setTimeout(() => {
+                pageMode = 'MAIN';
+                setTimeout(() => { mainStartBtnMounted = true; }, 15);
+              }, 15);
+            }
+          };
+
+          const mockSvc = {
+            app: {
+              mainPageMode: { get: async () => pageMode, getSnapshot: () => pageMode },
+              waitForRealMainPage: async () => 'timeout'
+            },
+            signal: {
+              pub: () => { pubCount += 1; },
+              sub: () => () => {}
+            },
+            source: {
+              sceneSource: { getSnapshot: () => ({}) },
+              currentScene: { getSnapshot: () => 's1' },
+              updateSource: async () => ({ result: true })
+            },
+            room: { isBanned: { getSnapshot: () => false } },
+            user: { anchorInfo: { getSnapshot: () => ({ display_id: 'delayed_launch_host' }) } }
+          };
+
+          const ctx = vm.createContext({
+            console, Date, Math, JSON, String, Number, Boolean, Array, Object, Set, Map, WeakSet, RegExp, Promise, Error, Function,
+            encodeURIComponent,
+            setInterval: () => 1,
+            clearInterval: () => {},
+            setTimeout: (fn, ms) => {
+              if (ms === 2500) return 1; // ignore pill timer
+              return setTimeout(fn, ms);
+            },
+            clearTimeout,
+            location: { href: 'file:///C:/Program%20Files/TikTok%20LIVE%20Studio/1.41.2/resources/app/html/main/index.html' },
+            document: {
+              body: { appendChild: () => {} },
+              getElementById: () => null,
+              createElement: () => ({ style: {}, addEventListener: () => {} }),
+              querySelector: (sel) => {
+                if (sel === '[data-testid="main-start-live-button"]' && mainStartBtnMounted) {
+                  return { disabled: false, click: () => {} };
+                }
+                if (sel.includes('go-live-button')) return hiddenBtn;
+                return null;
+              },
+              querySelectorAll: (sel) => {
+                if (sel.includes('go-live-button')) {
+                  return heroMounted ? [hiddenBtn, heroBtn] : [hiddenBtn];
+                }
+                return [];
+              }
+            },
+            MutationObserver: class { observe() {} disconnect() {} },
+            PubSub: {
+              publishSync: (topic) => { pubSubCalls.push(topic); return true; }
+            },
+            service: mockSvc,
+            window: null,
+            globalThis: null
+          });
+          ctx.window = ctx;
+          ctx.globalThis = ctx;
+          ctx.postMessage = () => {};
+          ctx.addEventListener = (ev, fn) => { if (ev === 'message') messageListeners.push(fn); };
+
+          vm.runInContext(mainWorldBody, ctx);
+          ctx.__TT_AUTO_RESTART_ENGINE__.mainStudioSettleMs = 20;
+          ctx.__TT_AUTO_RESTART_ENGINE__.launchRetryIntervalMs = 80;
+
+          // Mount hero button only AFTER 220ms (after first 2 retries already ran!)
+          setTimeout(() => { heroMounted = true; }, 220);
+
+          for (const fn of messageListeners) {
+            fn({ data: { __source: 'TT_AUTO_RESTART_PRELOAD', type: 'EXEC_COMMAND', payload: { cmd: 'START_LIVE' } } });
+          }
+
+          await new Promise((r) => setTimeout(r, 650));
+          assert.strictEqual(hiddenClicked, 0, 'Must NOT click hidden 0x0 pinHeader button');
+          assert(heroClicked >= 1, 'Expected visible hero Go LIVE button to be clicked once mounted');
+          assert(pubCount >= 3, 'Expected repeated retries (not just 1 retry) while waiting on LAUNCH');
+          assert.strictEqual(pageMode, 'MAIN', 'Expected transition to MAIN after delayed hero button mount');
+          assert(pubSubCalls.includes('MAIN_PROCESS.START_STREAM'), 'Expected MAIN_PROCESS.START_STREAM after entering MAIN');
+          ctx.__TT_AUTO_RESTART_ENGINE__.manualStopLive();
+          console.log('DELAYED_LAUNCH_RETRY_OK');
+          process.exit(0);
+        }
+
+        runTests().catch((err) => {
+          console.error(err);
+          process.exit(1);
+        });
+        """
+        res = subprocess.run(
+            ["node", "-e", script, str(hook_js)],
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            check=False,
+        )
+        self.assertEqual(res.returncode, 0, msg=res.stdout + "\n" + res.stderr)
+        self.assertIn("DELAYED_LAUNCH_RETRY_OK", res.stdout)
+
 
 if __name__ == "__main__":
     unittest.main()
