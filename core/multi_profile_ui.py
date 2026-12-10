@@ -30,6 +30,7 @@ from core.fleet_ops import (
     merge_profile_config_preset,
     run_staggered_batch_live,
 )
+from core.follower_stats import DailyFollowerTracker, format_follower_delta
 from core.manager_core import (
     append_event_log,
     atomic_write_json,
@@ -92,6 +93,7 @@ def format_profile_metrics_lines(
     heart_count: Any = None,
     follower_goal_enabled: bool = False,
     follower_goal_target: Any = 1000,
+    follower_today_delta: int | None = None,
 ) -> tuple[str, str, str, str]:
     """Return (row1_left, row1_right, row2_metrics_text, row2_color) cleanly without clipping."""
     ls = live_stats if isinstance(live_stats, dict) else {}
@@ -125,11 +127,13 @@ def format_profile_metrics_lines(
         except (TypeError, ValueError):
             has_viewers = False
 
+    delta_txt = format_follower_delta(follower_today_delta)
+    delta_suffix = f" ({delta_txt})" if delta_txt else ""
     if follower_goal_enabled:
         tgt = sanitize_follower_target(follower_goal_target, default=1000)
-        parts.append(f"👤 {fc}/🎯{_fmt_metric(tgt)}")
+        parts.append(f"👤 {fc}/🎯{_fmt_metric(tgt)}{delta_suffix}")
     else:
-        parts.append(f"👤 {fc}")
+        parts.append(f"👤 {fc}{delta_suffix}")
     parts.append(f"👍 {hc}")
 
     row2_text = " • ".join(parts)
@@ -648,6 +652,236 @@ class SyncConfigDialog(tk.Toplevel):
         self.destroy()
 
 
+class FollowerStatsDialog(tk.Toplevel):
+    """Modal showing daily, yesterday, and 7-day follower gains per account + shift baseline reset."""
+
+    def __init__(
+        self,
+        parent: tk.Misc,
+        tracker: DailyFollowerTracker,
+        on_changed: Callable[[], None] | None = None,
+    ) -> None:
+        super().__init__(parent)
+        self.tracker = tracker
+        self.on_changed = on_changed
+        self.title("Thống kê tăng Follow (Hôm nay & 7 ngày)")
+        self.configure(bg=C_BG)
+        self.resizable(True, True)
+        self.geometry("680x440")
+        self.minsize(560, 340)
+        self.transient(parent)
+        self.grab_set()
+        self.bind("<Escape>", lambda _e: self.destroy())
+
+        self._row_keys: dict[str, str] = {}
+        self._build_ui()
+        self.refresh_table()
+        self.focus_set()
+
+    def _build_ui(self) -> None:
+        hdr = tk.Frame(self, bg=C_CARD, padx=14, pady=10)
+        hdr.pack(fill=tk.X)
+        tk.Label(
+            hdr,
+            text="📈 THỐNG KÊ TĂNG FOLLOW THEO TÀI KHOẢN",
+            bg=C_CARD,
+            fg=C_SEL,
+            font=("Segoe UI", 11, "bold"),
+        ).pack(anchor=tk.W)
+        tk.Label(
+            hdr,
+            text="Tự chốt mốc đầu ngày (00:00) theo từng @acc, lưu bền khi tắt/mở Tool. Dùng 'Đặt lại mốc' để đo riêng từng ca live.",
+            bg=C_CARD,
+            fg=C_SUB,
+            font=("Segoe UI", 8),
+        ).pack(anchor=tk.W, pady=(2, 0))
+
+        # Summary metric strip
+        strip = tk.Frame(self, bg=C_BG, padx=14, pady=10)
+        strip.pack(fill=tk.X)
+        self._sum_labels: dict[str, tk.Label] = {}
+        for idx, (k, title, fg_col) in enumerate(
+            (
+                ("today", "HÔM NAY (TỔNG)", C_GREEN),
+                ("yesterday", "HÔM QUA (TỔNG)", C_SEL),
+                ("week", "7 NGÀY GẦN NHẤT", "#a78bfa"),
+            )
+        ):
+            card = tk.Frame(strip, bg=C_CARD, padx=12, pady=8, highlightbackground=C_BORDER, highlightthickness=1)
+            card.pack(side=tk.LEFT, fill=tk.X, expand=True, padx=(0 if idx == 0 else 8, 0))
+            tk.Label(card, text=title, bg=C_CARD, fg=C_SUB, font=("Segoe UI", 8, "bold")).pack(anchor=tk.W)
+            lbl = tk.Label(card, text="+0", bg=C_CARD, fg=fg_col, font=("Segoe UI", 14, "bold"))
+            lbl.pack(anchor=tk.W, pady=(2, 0))
+            self._sum_labels[k] = lbl
+
+        # Dark Treeview table
+        tbl_wrap = tk.Frame(self, bg=C_BG)
+        tbl_wrap.pack(fill=tk.BOTH, expand=True, padx=14, pady=(0, 8))
+        tbl_wrap.grid_rowconfigure(0, weight=1)
+        tbl_wrap.grid_columnconfigure(0, weight=1)
+
+        style = ttk.Style(self)
+        style.configure(
+            "FollowerStats.Treeview",
+            background=C_CARD,
+            foreground=C_TEXT,
+            fieldbackground=C_CARD,
+            rowheight=28,
+            font=("Segoe UI", 9),
+            borderwidth=0,
+        )
+        style.configure(
+            "FollowerStats.Treeview.Heading",
+            background=C_INNER,
+            foreground=C_SEL,
+            font=("Segoe UI", 9, "bold"),
+            relief="flat",
+        )
+        style.map(
+            "FollowerStats.Treeview",
+            background=[("selected", "#1d4ed8")],
+            foreground=[("selected", "#ffffff")],
+        )
+
+        cols = ("account", "current", "today", "yesterday", "week")
+        self.tree = ttk.Treeview(
+            tbl_wrap,
+            columns=cols,
+            show="headings",
+            selectmode="browse",
+            style="FollowerStats.Treeview",
+        )
+        self.tree.heading("account", text="Tài khoản / Profile", anchor=tk.W)
+        self.tree.heading("current", text="Hiện tại", anchor=tk.E)
+        self.tree.heading("today", text="Hôm nay", anchor=tk.E)
+        self.tree.heading("yesterday", text="Hôm qua", anchor=tk.E)
+        self.tree.heading("week", text="7 ngày", anchor=tk.E)
+
+        self.tree.column("account", width=230, minwidth=150, anchor=tk.W)
+        self.tree.column("current", width=95, minwidth=75, anchor=tk.E)
+        self.tree.column("today", width=105, minwidth=80, anchor=tk.E)
+        self.tree.column("yesterday", width=100, minwidth=80, anchor=tk.E)
+        self.tree.column("week", width=105, minwidth=80, anchor=tk.E)
+
+        self.tree.tag_configure("pos", foreground=C_GREEN)
+        self.tree.tag_configure("neg", foreground=C_RED)
+        self.tree.tag_configure("flat", foreground=C_TEXT)
+
+        vbar = ttk.Scrollbar(tbl_wrap, orient=tk.VERTICAL, command=self.tree.yview)
+        self.tree.configure(yscrollcommand=vbar.set)
+        self.tree.grid(row=0, column=0, sticky="nsew")
+        vbar.grid(row=0, column=1, sticky="ns")
+
+        # Action footer
+        foot = tk.Frame(self, bg=C_CARD, padx=14, pady=10)
+        foot.pack(fill=tk.X)
+
+        def _fbtn(txt: str, cmd: Callable[[], Any], bg: str, fg: str = "#ffffff", side: str = tk.LEFT) -> tk.Button:
+            b = tk.Button(
+                foot,
+                text=txt,
+                command=cmd,
+                bg=bg,
+                fg=fg,
+                relief=tk.FLAT,
+                padx=10,
+                pady=5,
+                cursor="hand2",
+                font=("Segoe UI", 9, "bold"),
+            )
+            b.pack(side=side, padx=(0, 6) if side == tk.LEFT else (6, 0))
+            return b
+
+        _fbtn("↺ Đặt lại mốc acc chọn", self._reset_selected, C_AMBER)
+        _fbtn("↺ Đặt lại mốc tất cả", self._reset_all, C_RED)
+        _fbtn("🔄 Làm mới", self.refresh_table, C_BORDER, C_SEL)
+        _fbtn("Đóng", self.destroy, C_INNER, C_TEXT, side=tk.RIGHT)
+
+    def refresh_table(self) -> None:
+        self.tree.delete(*self.tree.get_children())
+        self._row_keys.clear()
+        rows = self.tracker.get_summary_rows()
+
+        sum_today = 0
+        sum_yest = 0
+        sum_week = 0
+        has_yest = False
+        has_week = False
+
+        for r in rows:
+            td = r.get("today_delta")
+            yd = r.get("yesterday_delta")
+            wd = r.get("last_7d_delta")
+            if td is not None:
+                sum_today += int(td)
+            if yd is not None:
+                sum_yest += int(yd)
+                has_yest = True
+            if wd is not None:
+                sum_week += int(wd)
+                has_week = True
+
+            acct_lbl = r["label"]
+            if r.get("profile_name") and r["profile_name"] not in acct_lbl:
+                acct_lbl = f"{acct_lbl}  ({r['profile_name']})"
+
+            cur_str = f"{int(r.get('current') or 0):,}"
+            td_str = format_follower_delta(td) if td is not None else "—"
+            yd_str = format_follower_delta(yd) if yd is not None else "—"
+            wd_str = format_follower_delta(wd) if wd is not None else "—"
+
+            tag = "flat"
+            if td is not None and td > 0:
+                tag = "pos"
+            elif td is not None and td < 0:
+                tag = "neg"
+
+            iid = self.tree.insert("", tk.END, values=(acct_lbl, cur_str, td_str, yd_str, wd_str), tags=(tag,))
+            self._row_keys[iid] = r["key"]
+
+        self._sum_labels["today"].configure(
+            text=format_follower_delta(sum_today) or "+0",
+            fg=C_RED if sum_today < 0 else C_GREEN,
+        )
+        self._sum_labels["yesterday"].configure(
+            text=format_follower_delta(sum_yest) if has_yest else "—",
+        )
+        self._sum_labels["week"].configure(
+            text=format_follower_delta(sum_week) if has_week else "—",
+        )
+
+    def _reset_selected(self) -> None:
+        sel = self.tree.selection()
+        if not sel:
+            messagebox.showinfo("Chưa chọn tài khoản", "Hãy bấm chọn 1 dòng tài khoản trong bảng để đặt lại mốc.", parent=self)
+            return
+        key = self._row_keys.get(sel[0])
+        if not key:
+            return
+        if not messagebox.askyesno(
+            "Đặt lại mốc Follow hôm nay?",
+            f"Đặt lại mốc tăng hôm nay của '{key}' về +0 (tính lại từ số follow hiện tại cho ca live mới)?\n(Lịch sử các ngày trước vẫn được giữ nguyên.)",
+            parent=self,
+        ):
+            return
+        self.tracker.reset_today_baseline(key)
+        self.refresh_table()
+        if self.on_changed:
+            self.on_changed()
+
+    def _reset_all(self) -> None:
+        if not messagebox.askyesno(
+            "Đặt lại mốc TẤT CẢ tài khoản?",
+            "Đặt lại mốc tăng hôm nay của TẤT CẢ tài khoản về +0 (tính lại từ số follow hiện tại cho ca live mới)?\n(Lịch sử các ngày trước vẫn được giữ nguyên.)",
+            parent=self,
+        ):
+            return
+        self.tracker.reset_today_baseline(None)
+        self.refresh_table()
+        if self.on_changed:
+            self.on_changed()
+
+
 class MultiProfileTabController:
     """Manages the persistent Left-Column Profile List in the 2-Column Master-Detail Dashboard."""
 
@@ -680,6 +914,7 @@ class MultiProfileTabController:
         self.monitor = MultiProfileMonitor(hook_js_path=self.hook_js_path)
         self.channel_cache = ChannelStatsCache(ttl_seconds=90.0)
         self.follower_goals = FollowerGoalTracker()
+        self.follower_stats = DailyFollowerTracker(app_data_dir() / "follower_history.json")
         self.violation_tracker = ViolationStatsTracker(app_data_dir() / "violation_history.json")
         self.ram_watchdog = RamWatchdogTracker(cooldown_sec=1800.0)
         self.auto_minimize = AutoMinimizeTracker(delay_sec=5.0)
@@ -833,7 +1068,9 @@ class MultiProfileTabController:
         bar2.pack(fill=tk.X, padx=(10, 6), pady=(0, 4))
         _b(bar2, "🔴 LIVE hết", self._start_live_all_staggered, "#fe2c55")
         _b(bar2, "⏹ Dừng LIVE hết", self._stop_live_all, "#b91c1c")
-        _b(bar2, "📋 Đồng bộ cấu hình", self._open_sync_config_dialog, C_BLUE)
+        _b(bar2, "📋 Đồng bộ", self._open_sync_config_dialog, C_BLUE)
+        self.btn_follower_stats = _b(bar2, "📈 Follow", self._open_follower_stats_dialog, C_BORDER, C_SEL)
+        self._refresh_follower_stats_button()
 
         opt = tk.Frame(self.parent, bg=C_BG, padx=10, pady=2)
         opt.pack(fill=tk.X)
@@ -1658,6 +1895,28 @@ class MultiProfileTabController:
             return
         webbrowser.open(channel_url(uid))
 
+    def _refresh_follower_stats_button(self) -> None:
+        btn = getattr(self, "btn_follower_stats", None)
+        if btn is None:
+            return
+        total_delta, tracked_cnt = self.follower_stats.get_fleet_today_total()
+        if tracked_cnt <= 0:
+            btn.configure(text="📈 Follow", bg=C_BORDER, fg=C_SEL)
+        else:
+            d_txt = format_follower_delta(total_delta)
+            bg_col = "#065f46" if total_delta > 0 else ("#7f1d1d" if total_delta < 0 else C_BORDER)
+            fg_col = "#ffffff" if total_delta != 0 else C_SEL
+            btn.configure(text=f"📈 {d_txt} FL", bg=bg_col, fg=fg_col)
+
+    def _open_follower_stats_dialog(self) -> None:
+        def _after_reset() -> None:
+            self._refresh_follower_stats_button()
+            self._set_status("📈 Đã đặt lại mốc tăng Follow hôm nay.")
+
+        dlg = FollowerStatsDialog(self.root, self.follower_stats, on_changed=_after_reset)
+        self.root.wait_window(dlg)
+        self._refresh_follower_stats_button()
+
     def _set_timer(self, p_id: int) -> None:
         prof = self.manager.get_profile(p_id)
         if not prof:
@@ -2018,6 +2277,15 @@ class MultiProfileTabController:
             cstats = cstats or {}
             fc_raw = cstats.get("follower_count") if cstats.get("follower_count") is not None else ch.get("follower_count")
             hc_raw = cstats.get("heart_count")
+            prof_obj = self.manager.get_profile(pid) if pid != 0 else None
+            prof_name = "Studio Gốc" if pid == 0 else (prof_obj.name if prof_obj else f"Profile #{pid}")
+            today_fl_delta: int | None = None
+            if fc_raw is not None and not isinstance(fc_raw, bool):
+                today_fl_delta = self.follower_stats.record(
+                    uid, fc_raw, profile_key=f"p_{pid}", profile_name=prof_name
+                )
+            elif uid:
+                today_fl_delta = self.follower_stats.get_today_delta(uid, profile_key=f"p_{pid}")
             ls = st.get("live_stats") if isinstance(st.get("live_stats"), dict) else {}
             if is_live_now and ls.get("viewers") is not None and not isinstance(ls.get("viewers"), bool):
                 try:
@@ -2035,6 +2303,7 @@ class MultiProfileTabController:
                 heart_count=hc_raw,
                 follower_goal_enabled=bool(cfg.get("follower_goal_enabled")),
                 follower_goal_target=cfg.get("follower_goal_target", 1000),
+                follower_today_delta=today_fl_delta,
             )
             wd["lbl_chan"].configure(text=r1_left)
             wd["lbl_ar"].configure(
@@ -2063,6 +2332,7 @@ class MultiProfileTabController:
             else:
                 wd["lbl_timer"].pack_forget()
 
+        self._refresh_follower_stats_button()
         if hasattr(self, "lbl_list_title"):
             if any_live_viewers:
                 self.lbl_list_title.configure(text=f"📋 DANH SÁCH PROFILE • 👁 {_fmt_metric(total_live_viewers)}")
