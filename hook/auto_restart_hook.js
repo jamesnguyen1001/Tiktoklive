@@ -193,6 +193,25 @@ function createCoreModule() {
       return textCheck;
     }
 
+    // Ignore TikTok's silent room-startup perception packets carrying only comma-separated numeric rule IDs
+    // (punishTypeId=3 with NO visible dialog/toast), which otherwise falsely kill clean LIVE sessions at t+2..4s.
+    // Real restrictions carry text reasons like "room_nr credit: 0", punishTypeId=70, or a visible dialog/toast.
+    const hasUiNotice = Boolean(
+      extractTextFromField(dialog.title) ||
+        extractTextFromField(dialog.subTitle) ||
+        extractTextFromField(payload.toast) ||
+        extractTextFromField(payload.floatText) ||
+        extractTextFromField(payload.title) ||
+        extractTextFromField(payload.subTitle)
+    );
+    const isNumericIdListReason = /^\d+(?:\s*,\s*\d+)+$/.test(punishReason.trim());
+    if (punishTypeId === 3 && isNumericIdListReason && !hasUiNotice) {
+      return {
+        category: "IGNORE",
+        reason: "silent_numeric_nr_ids:" + punishReason.slice(0, 60)
+      };
+    }
+
     // 3. Check RESTART conditions
     // PunishTypeId: 70 = ViewerLimit, 3 = NR (Not Recommended)
     if (punishTypeId === 70 || punishTypeId === 3) {
@@ -3943,6 +3962,7 @@ if (typeof process !== "undefined" && process.versions && process.versions.elect
 
             // Layer 1A: Hook console.log for "【viewer limit】msg perception"
             const origConsoleLog = console.log;
+            let lastSilentNrLogTs = 0;
             console.log = function(...args) {
               try {
                 if (args[0] === '【viewer limit】msg perception' && args[1]) {
@@ -3953,6 +3973,21 @@ if (typeof process !== "undefined" && process.versions && process.versions.elect
                     engine.triggerRestriction(res.reason, false);
                   } else if (res.category === 'IGNORE') {
                     engine.recordIgnoredPerception(res.reason);
+                    if (String(res.reason || '').startsWith('silent_numeric_nr_ids:') && Date.now() - lastSilentNrLogTs > 60000) {
+                      lastSilentNrLogTs = Date.now();
+                      const pi = (args[1] && (args[1].punishInfo || args[1].punish_info)) || {};
+                      postToPreload('APPEND_EVENT', {
+                        eventType: 'PERCEPTION_IGNORED',
+                        message: 'Đã bỏ qua gói tin mã số nội bộ đầu phiên (punishTypeId=3 không có cảnh báo/popup) -> Giữ nguyên LIVE.',
+                        extra: {
+                          punish_type_id: pi.punishTypeId ?? pi.punish_type_id ?? null,
+                          punish_type: String(pi.punishType || pi.punish_type || ''),
+                          punish_reason: String(pi.punishReason || pi.punish_reason || '').slice(0, 120),
+                          duration: pi.duration ?? null,
+                          show_reason: String(pi.showReason || '').slice(0, 80)
+                        }
+                      });
+                    }
                   }
                 }
               } catch (_) {}

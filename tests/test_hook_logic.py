@@ -2515,6 +2515,70 @@ class TestHookLogic(unittest.TestCase):
         self.assertEqual(res.returncode, 0, msg=res.stdout + "\n" + res.stderr)
         self.assertIn("DELAYED_LAUNCH_RETRY_OK", res.stdout)
 
+    def test_silent_numeric_nr_id_list_without_dialog_is_ignored_while_real_room_nr_restarts(self):
+        """Regression: TikTok sends punishTypeId=3 with 24-25 numeric IDs (no dialog/toast) at t+2s on clean streams."""
+        hook_js = Path(__file__).resolve().parent.parent / "hook" / "auto_restart_hook.js"
+        script = r"""
+        const assert = require('assert');
+        const core = require(process.argv[1]);
+
+        // 1. Silent numeric-ID list packet at t+2s (NO dialog, NO toast) -> MUST IGNORE!
+        const rSilent1 = core.classifyPerceptionPayload({
+          punishInfo: {
+            punishTypeId: 3,
+            punishType: 'nr',
+            punishReason: '94772,63697,93327,90531,97629,87402,64389,94853,90529,101075,99998,97059'
+          }
+        }, 'strict_restriction');
+        assert.strictEqual(rSilent1.category, 'IGNORE', 'Silent numeric ID list with punishTypeId=3 must be IGNORED, got: ' + JSON.stringify(rSilent1));
+
+        // Even in all_warnings mode, silent numeric ID list with no UI notice must NOT kill LIVE at t+2s
+        const rSilent2 = core.classifyPerceptionPayload({
+          punishInfo: {
+            punishTypeId: 3,
+            punishType: '',
+            punishReason: '94772,63697,93327,90531'
+          }
+        }, 'all_warnings');
+        assert.strictEqual(rSilent2.category, 'IGNORE', 'Silent numeric ID list must be IGNORED in all_warnings too');
+
+        // 2. Same numeric IDs WITH a visible dialog or toast -> MUST RESTART!
+        const rWithDialog = core.classifyPerceptionPayload({
+          punishInfo: { punishTypeId: 3, punishType: 'nr', punishReason: '94772,63697,93327' },
+          dialog: { title: { defaultPattern: 'Restricted' }, subTitle: { defaultPattern: 'Unoriginal content' } }
+        }, 'strict_restriction');
+        assert.strictEqual(rWithDialog.category, 'RESTART', 'Numeric IDs WITH visible dialog must RESTART');
+
+        const rWithToast = core.classifyPerceptionPayload({
+          punishInfo: { punishTypeId: 3, punishType: 'nr', punishReason: '94772,63697,93327' },
+          toast: { defaultPattern: 'Your LIVE is not eligible for recommendation' }
+        }, 'strict_restriction');
+        assert.strictEqual(rWithToast.category, 'RESTART', 'Numeric IDs WITH visible toast must RESTART');
+
+        // 3. Real room_nr restriction (like Studio 1 at 14:41) -> MUST STILL RESTART!
+        const rRealNr = core.classifyPerceptionPayload({
+          punishInfo: { punishTypeId: 3, punishType: 'nr', punishReason: 'room_nr credit: 0' }
+        }, 'strict_restriction');
+        assert.strictEqual(rRealNr.category, 'RESTART', 'Real room_nr credit: 0 must STILL RESTART');
+
+        // 4. Real ViewerLimit (punishTypeId=70) -> MUST STILL RESTART!
+        const rViewerLimit = core.classifyPerceptionPayload({
+          punishInfo: { punishTypeId: 70, punishReason: '94772,63697' }
+        }, 'strict_restriction');
+        assert.strictEqual(rViewerLimit.category, 'RESTART', 'punishTypeId=70 ViewerLimit must ALWAYS RESTART');
+
+        console.log('SILENT_NUMERIC_NR_FILTER_OK');
+        """
+        res = subprocess.run(
+            ["node", "-e", script, str(hook_js)],
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            check=False,
+        )
+        self.assertEqual(res.returncode, 0, msg=res.stdout + "\n" + res.stderr)
+        self.assertIn("SILENT_NUMERIC_NR_FILTER_OK", res.stdout)
+
 
 if __name__ == "__main__":
     unittest.main()
