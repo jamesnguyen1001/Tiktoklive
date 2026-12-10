@@ -312,7 +312,7 @@ class LogWatcher:
                 self._pending_log_perception_ts = 0.0
             elif (
                 last_ignored_ts_ms > self._last_consumed_ignored_ts
-                and last_ignored_ts_sec >= self._pending_log_perception_ts - 2.0
+                and last_ignored_ts_sec >= self._pending_log_perception_ts - 20.0
             ):
                 # Layer 1 or 2 already saw and intentionally IGNORED this perception (consume once!)
                 self._last_consumed_ignored_ts = last_ignored_ts_ms

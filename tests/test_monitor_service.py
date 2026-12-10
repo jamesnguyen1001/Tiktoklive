@@ -156,6 +156,42 @@ class TestMonitorService(unittest.TestCase):
                 self.assertTrue(started_evt.wait(timeout=1.0), "Async Telegram thread should have started")
                 release_evt.set()
 
+    def test_layer3_respects_ignored_perception_across_im_log_batch_delay(self):
+        """Regression: TikTok batches [im] WebcastPerceptionMessage log lines 5-15s after Layer 1 ignored it."""
+        import time
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            ipc_dir = root / "ipc"
+            logs_dir = root / "logs"
+            ipc_dir.mkdir(parents=True, exist_ok=True)
+            logs_dir.mkdir(parents=True, exist_ok=True)
+            log_file = logs_dir / "LS-renderer.2026-12-10.log"
+            log_file.write_text("boot\n", encoding="utf-8")
+
+            watcher = LogWatcher(ipc_dir=ipc_dir, logs_dir=logs_dir, async_alerts=False)
+            cfg = {"enabled": True, "auto_rehook": False}
+            # Initial poll sets file offset
+            watcher.poll_once(cfg)
+
+            # Layer 1 ignored the silent perception packet 8 seconds ago
+            ignored_ts_ms = int((time.time() - 8.0) * 1000)
+            atomic_write_json(
+                ipc_dir / "state.json",
+                {"status": "LIVE", "is_live": True, "last_ignored_perception_ts": ignored_ts_ms},
+            )
+            # Now TikTok's batched [im] summary flushes into LS-renderer.log
+            with open(log_file, "a", encoding="utf-8") as f:
+                f.write('[2026-12-10T16:12:14.035] [INFO] renderer - [im],{"WebcastPerceptionMessage":1}\n')
+
+            watcher.poll_once(cfg)
+            self.assertEqual(
+                watcher._pending_log_perception_ts,
+                0.0,
+                "Layer 3 must consume Layer 1's ignored perception even when [im] log flushes 8s later!",
+            )
+            self.assertFalse((ipc_dir / "commands.json").exists(), "Layer 3 must NOT issue TRIGGER_RESTART")
+
 
 if __name__ == "__main__":
     unittest.main()

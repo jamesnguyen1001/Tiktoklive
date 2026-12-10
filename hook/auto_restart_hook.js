@@ -39,6 +39,34 @@ function createCoreModule() {
     "đình chỉ quyền truy cập live"
   ];
 
+  // Appealable account-health strike keywords: FATAL & preserved within first 15s of LIVE so user can click [Appeal];
+  // after >= 15s (mid-session, e.g. 10-50 min), auto-click [OK] & restart LIVE normally.
+  const EARLY_APPEAL_WINDOW_MS = 15000;
+  const APPEALABLE_STRIKE_KEYWORDS = [
+    "integrity and authenticity",
+    "suspicious activity",
+    "tính toàn vẹn và tính xác thực",
+    "toàn vẹn và tính xác thực",
+    "toàn vẹn và xác thực",
+    "hoạt động đáng ngờ"
+  ];
+
+  function isWithinEarlyAppealWindow(liveStartedAt, nowMs, windowMs, engineState) {
+    const st = String(engineState || "");
+    if (st === "PAUSED_FATAL" || st === "STARTING" || st === "IDLE") {
+      return true;
+    }
+    const w =
+      windowMs === undefined || windowMs === null || !Number.isFinite(Number(windowMs))
+        ? EARLY_APPEAL_WINDOW_MS
+        : Math.max(0, Number(windowMs));
+    if (w <= 0) return false;
+    const startTs = Number(liveStartedAt || 0);
+    if (!Number.isFinite(startTs) || startTs <= 0) return true;
+    const now = Number.isFinite(Number(nowMs)) ? Number(nowMs) : Date.now();
+    return now - startTs < w;
+  }
+
   const RESTRICTION_KEYWORDS = [
     "phien live da bi han che hien thi",
     "phiên live đã bị hạn chế hiển thị",
@@ -85,7 +113,7 @@ function createCoreModule() {
     return String(field);
   }
 
-  function classifyDomText(rawText, filterMode) {
+  function classifyDomText(rawText, filterMode, timingOpts) {
     if (!rawText || typeof rawText !== "string") {
       return { category: "IGNORE", reason: "empty_text" };
     }
@@ -103,6 +131,23 @@ function createCoreModule() {
     for (const kw of FATAL_KEYWORDS) {
       if (lower.includes(kw)) {
         return { category: "FATAL", reason: "fatal_keyword:" + kw };
+      }
+    }
+
+    for (const kw of APPEALABLE_STRIKE_KEYWORDS) {
+      if (lower.includes(kw)) {
+        const isEarly = !timingOpts
+          ? true
+          : isWithinEarlyAppealWindow(
+              timingOpts.liveStartedAt,
+              timingOpts.nowMs,
+              timingOpts.earlyAppealWindowMs,
+              timingOpts.engineState
+            );
+        if (isEarly) {
+          return { category: "FATAL", reason: "early_all_nr_appeal:" + kw };
+        }
+        return { category: "RESTART", reason: "mid_session_all_nr:" + kw };
       }
     }
 
@@ -124,7 +169,7 @@ function createCoreModule() {
     return { category: "IGNORE", reason: "no_match" };
   }
 
-  function classifyPerceptionPayload(payload, filterMode) {
+  function classifyPerceptionPayload(payload, filterMode, timingOpts) {
     if (!payload || typeof payload !== "object") {
       return { category: "IGNORE", reason: "empty_payload" };
     }
@@ -185,30 +230,41 @@ function createCoreModule() {
       String(punishInfo.showReason || "")
     ].join(" ");
 
-    const textCheck = classifyDomText(combinedText, filterMode);
+    const textCheck = classifyDomText(combinedText, filterMode, timingOpts);
     if (textCheck.category === "IGNORE" && textCheck.reason.startsWith("restored_or_non_live:")) {
       return textCheck;
     }
-    if (textCheck.category === "FATAL") {
+    if (textCheck.category === "FATAL" && !textCheck.reason.startsWith("early_all_nr_appeal:")) {
       return textCheck;
     }
 
-    // Ignore TikTok's silent room-startup perception packets carrying only comma-separated numeric rule IDs
-    // (punishTypeId=3 with NO visible dialog/toast), which otherwise falsely kill clean LIVE sessions at t+2..4s.
-    // Real restrictions carry text reasons like "room_nr credit: 0", punishTypeId=70, or a visible dialog/toast.
-    const hasUiNotice = Boolean(
-      extractTextFromField(dialog.title) ||
-        extractTextFromField(dialog.subTitle) ||
-        extractTextFromField(payload.toast) ||
-        extractTextFromField(payload.floatText) ||
-        extractTextFromField(payload.title) ||
-        extractTextFromField(payload.subTitle)
-    );
-    const isNumericIdListReason = /^\d+(?:\s*,\s*\d+)+$/.test(punishReason.trim());
-    if (punishTypeId === 3 && isNumericIdListReason && !hasUiNotice) {
+    // Account-level Account Health / BRIC Health strike (all_nr = LIVE visibility restricted across all rooms).
+    // Within first 15s of LIVE -> FATAL & keep [Appeal]/[OK] popup open so user can appeal.
+    // After >= 15s (mid-session, e.g. 10-50 min) -> RESTART (auto-click [OK], stop & restart LIVE normally).
+    const isAccountAllNr =
+      punishType === "all_nr" ||
+      combinedText.toLowerCase().includes("ttlive_brichealth") ||
+      (punishTypeId === 3 && /^\d+(?:\s*,\s*\d+)+$/.test(punishReason.trim())) ||
+      textCheck.reason.startsWith("early_all_nr_appeal:") ||
+      textCheck.reason.startsWith("mid_session_all_nr:");
+    if (isAccountAllNr) {
+      const isEarly = !timingOpts
+        ? true
+        : isWithinEarlyAppealWindow(
+            timingOpts.liveStartedAt,
+            timingOpts.nowMs,
+            timingOpts.earlyAppealWindowMs,
+            timingOpts.engineState
+          );
+      if (isEarly) {
+        return {
+          category: "FATAL",
+          reason: "account_all_nr: Gậy trong 15s đầu (LIVE visibility restricted — giữ bảng để bấm Appeal kháng cáo)"
+        };
+      }
       return {
-        category: "IGNORE",
-        reason: "silent_numeric_nr_ids:" + punishReason.slice(0, 60)
+        category: "RESTART",
+        reason: "account_all_nr_mid_session: Gậy sau 15s -> Bấm OK & tự phát LIVE lại"
       };
     }
 
@@ -284,14 +340,14 @@ function createCoreModule() {
         opts.config || {}
       );
       this.isLiveFn = opts.isLiveFn || (() => false);
-      this.stopLiveFn = opts.stopLiveFn || (() => {});
-      this.startLiveFn = opts.startLiveFn || (() => {});
-      this.cancelActionsFn = opts.cancelActionsFn || (() => {});
-      this.requestSwitchVideoFn = opts.requestSwitchVideoFn || (() => {});
-      this.requestSwitchTitleFn = opts.requestSwitchTitleFn || (() => {});
-      this.requestSwitchHiddenImageFn = opts.requestSwitchHiddenImageFn || (() => {});
-      this.disableAllowGiftsFn = opts.disableAllowGiftsFn || (() => {});
-      this.enableAutoPostFn = opts.enableAutoPostFn || (() => {});
+      this.stopLiveFn = opts.stopLiveFn || (() => { });
+      this.startLiveFn = opts.startLiveFn || (() => { });
+      this.cancelActionsFn = opts.cancelActionsFn || (() => { });
+      this.requestSwitchVideoFn = opts.requestSwitchVideoFn || (() => { });
+      this.requestSwitchTitleFn = opts.requestSwitchTitleFn || (() => { });
+      this.requestSwitchHiddenImageFn = opts.requestSwitchHiddenImageFn || (() => { });
+      this.disableAllowGiftsFn = opts.disableAllowGiftsFn || (() => { });
+      this.enableAutoPostFn = opts.enableAutoPostFn || (() => { });
       this.enterMainStudioBeforeStartFn =
         typeof opts.enterMainStudioBeforeStartFn === "function" ? opts.enterMainStudioBeforeStartFn : null;
       this.mainStudioSettleMs =
@@ -320,8 +376,8 @@ function createCoreModule() {
       this.scheduledRestartOverrideMs =
         opts.scheduledRestartOverrideMs !== undefined ? Number(opts.scheduledRestartOverrideMs) : null;
       this.domGraceOverrideMs = opts.domGraceOverrideMs !== undefined ? Number(opts.domGraceOverrideMs) : null;
-      this.onStateChange = opts.onStateChange || (() => {});
-      this.onLogEvent = opts.onLogEvent || (() => {});
+      this.onStateChange = opts.onStateChange || (() => { });
+      this.onLogEvent = opts.onLogEvent || (() => { });
 
       this.state = "IDLE"; // IDLE | LIVE | STOPPING | WAITING_COOLDOWN | STARTING | PAUSED_BREAKER | PAUSED_FATAL
       this.countdownRemaining = 0;
@@ -431,7 +487,7 @@ function createCoreModule() {
         );
         try {
           this.requestSwitchVideoFn();
-        } catch (_) {}
+        } catch (_) { }
         this.resetPeriodicVideoTimer();
         this._emitState();
       }, delayMs);
@@ -582,7 +638,7 @@ function createCoreModule() {
       let liveNow = false;
       try {
         liveNow = Boolean(this.isLiveFn());
-      } catch (_) {}
+      } catch (_) { }
       if (liveNow) {
         try {
           this.stopLiveFn();
@@ -648,7 +704,7 @@ function createCoreModule() {
             this.state = "PAUSED_BREAKER";
             try {
               this.stopLiveFn();
-            } catch (_) {}
+            } catch (_) { }
             this.onLogEvent(
               "CIRCUIT_BREAKER",
               `CẦU CHÌ NGẮT MẠCH: Đã tắt/bật lại ${this.restartTimestamps.length} lần trong 1 giờ qua. Tự động tạm dừng để tránh khóa LIVE!`,
@@ -673,7 +729,7 @@ function createCoreModule() {
             this.state = "PAUSED_BREAKER";
             try {
               this.stopLiveFn();
-            } catch (_) {}
+            } catch (_) { }
             this.onLogEvent(
               "CIRCUIT_BREAKER",
               `CẦU CHÌ NGẮT MẠCH: Bị hạn chế 3 lần liên tiếp ngay khi vừa phát LIVE. Đã tắt LIVE và tạm dừng bảo vệ kênh!`,
@@ -739,7 +795,7 @@ function createCoreModule() {
       );
       try {
         this.requestSwitchVideoFn();
-      } catch (_) {}
+      } catch (_) { }
       if (this.config.video_periodic_switch_enabled) {
         this.resetPeriodicVideoTimer();
       }
@@ -763,7 +819,7 @@ function createCoreModule() {
           if (this.state !== "WAITING_COOLDOWN") return;
           try {
             this.requestSwitchVideoFn();
-          } catch (_) {}
+          } catch (_) { }
         }, delayMs);
       }
 
@@ -777,7 +833,7 @@ function createCoreModule() {
           if (this.state !== "WAITING_COOLDOWN") return;
           try {
             this.requestSwitchTitleFn();
-          } catch (_) {}
+          } catch (_) { }
         }, titleDelayMs);
       }
 
@@ -791,7 +847,7 @@ function createCoreModule() {
           if (this.state !== "WAITING_COOLDOWN") return;
           try {
             this.requestSwitchHiddenImageFn();
-          } catch (_) {}
+          } catch (_) { }
         }, imgDelayMs);
       }
 
@@ -803,12 +859,12 @@ function createCoreModule() {
           if (this.config.disable_allow_gifts_before_live) {
             try {
               this.disableAllowGiftsFn();
-            } catch (_) {}
+            } catch (_) { }
           }
           if (this.config.enable_auto_post_before_live) {
             try {
               this.enableAutoPostFn();
-            } catch (_) {}
+            } catch (_) { }
           }
         }, preLiveDelayMs);
       }
@@ -827,6 +883,7 @@ function createCoreModule() {
 
     _executeStartLive(isManualTest) {
       this.state = "STARTING";
+      this.liveStartedAt = 0;
       this.countdownRemaining = 0;
       this.restartCountTotal += 1;
       if (!isManualTest) {
@@ -840,12 +897,12 @@ function createCoreModule() {
       if (this.config.disable_allow_gifts_before_live) {
         try {
           this.disableAllowGiftsFn();
-        } catch (_) {}
+        } catch (_) { }
       }
       if (this.config.enable_auto_post_before_live) {
         try {
           this.enableAutoPostFn();
-        } catch (_) {}
+        } catch (_) { }
       }
 
       try {
@@ -864,7 +921,7 @@ function createCoreModule() {
         let liveNow = false;
         try {
           liveNow = Boolean(this.isLiveFn());
-        } catch (_) {}
+        } catch (_) { }
         if (liveNow) {
           this.syncLiveStatus(true);
         } else if (this.startRetryCount < 2) {
@@ -876,7 +933,7 @@ function createCoreModule() {
           );
           try {
             this.startLiveFn();
-          } catch (_) {}
+          } catch (_) { }
           this._armVerifyStartTimer(isManualTest);
         } else {
           this.triggerFatal("Không thể tự phát LIVE lại sau 3 lần thử");
@@ -911,7 +968,7 @@ function createCoreModule() {
       let liveNow = false;
       try {
         liveNow = Boolean(this.isLiveFn());
-      } catch (_) {}
+      } catch (_) { }
       if (liveNow) {
         this.state = "LIVE";
         this.onLogEvent("MANUAL_START_LIVE", "Phòng hiện đang phát LIVE rồi.", {});
@@ -919,6 +976,7 @@ function createCoreModule() {
         return false;
       }
       this.state = "STARTING";
+      this.liveStartedAt = 0;
       this._manualStartToken += 1;
       const myToken = this._manualStartToken;
       this.onLogEvent("MANUAL_START_LIVE", "Người dùng bấm Phát LIVE trên màn hình -> Đang bật phát LIVE...", {});
@@ -936,7 +994,7 @@ function createCoreModule() {
           let isNowLive = false;
           try {
             isNowLive = Boolean(this.isLiveFn());
-          } catch (_) {}
+          } catch (_) { }
           if (isNowLive) {
             this.syncLiveStatus(true);
           } else {
@@ -951,12 +1009,12 @@ function createCoreModule() {
         if (this.config.disable_allow_gifts_before_live && typeof this.disableAllowGiftsFn === "function") {
           try {
             this.disableAllowGiftsFn();
-          } catch (_) {}
+          } catch (_) { }
         }
         if (this.config.enable_auto_post_before_live && typeof this.enableAutoPostFn === "function") {
           try {
             this.enableAutoPostFn();
-          } catch (_) {}
+          } catch (_) { }
         }
         const hasHiddenImgDir = Boolean(
           this.config.hidden_image_enabled && String(this.config.hidden_image_library_dir || "").trim()
@@ -994,7 +1052,7 @@ function createCoreModule() {
           } else if (typeof this.requestSwitchHiddenImageFn === "function") {
             try {
               this.requestSwitchHiddenImageFn();
-            } catch (_) {}
+            } catch (_) { }
           }
         }
 
@@ -1143,7 +1201,7 @@ function createCoreModule() {
       this._clearScheduledRestartTimer();
       try {
         this.cancelActionsFn();
-      } catch (_) {}
+      } catch (_) { }
     }
 
     getStateSnapshot() {
@@ -1152,7 +1210,7 @@ function createCoreModule() {
       let isLiveNow = false;
       try {
         isLiveNow = Boolean(this.isLiveFn());
-      } catch (_) {}
+      } catch (_) { }
       return {
         status: this.state,
         is_live: isLiveNow,
@@ -1174,7 +1232,7 @@ function createCoreModule() {
     _emitState() {
       try {
         this.onStateChange(this.getStateSnapshot());
-      } catch (_) {}
+      } catch (_) { }
     }
   }
 
@@ -1193,8 +1251,8 @@ function createCoreModule() {
         currentHref !== undefined
           ? currentHref
           : typeof location !== "undefined" && location.href
-          ? location.href
-          : ""
+            ? location.href
+            : ""
       ).toLowerCase();
       if (!href || href === "about:blank") {
         return false;
@@ -1243,7 +1301,7 @@ function createCoreModule() {
       pending = false;
       try {
         fn();
-      } catch (_) {}
+      } catch (_) { }
     }
 
     return {
@@ -1514,8 +1572,8 @@ function createCoreModule() {
         opts.config || {}
       );
       this.sendChatFn = opts.sendChatFn || (async () => ({ success: false, error: "no_sender" }));
-      this.onStateChange = opts.onStateChange || (() => {});
-      this.onLogEvent = opts.onLogEvent || (() => {});
+      this.onStateChange = opts.onStateChange || (() => { });
+      this.onLogEvent = opts.onLogEvent || (() => { });
       this.randomFn = opts.randomFn || Math.random;
       this.greetingDelayOverrideMs = opts.greetingDelayOverrideMs !== undefined ? Number(opts.greetingDelayOverrideMs) : null;
       this.periodicDelayOverrideMs = opts.periodicDelayOverrideMs !== undefined ? Number(opts.periodicDelayOverrideMs) : null;
@@ -1729,7 +1787,7 @@ function createCoreModule() {
     _emitState() {
       try {
         this.onStateChange(this.getSnapshot());
-      } catch (_) {}
+      } catch (_) { }
     }
   }
 
@@ -1746,8 +1804,8 @@ function createCoreModule() {
       );
       this.showImageFn = typeof opts.showImageFn === "function" ? opts.showImageFn : () => false;
       this.hideImageFn = typeof opts.hideImageFn === "function" ? opts.hideImageFn : () => false;
-      this.onLogEvent = typeof opts.onLogEvent === "function" ? opts.onLogEvent : () => {};
-      this.onStateChange = typeof opts.onStateChange === "function" ? opts.onStateChange : () => {};
+      this.onLogEvent = typeof opts.onLogEvent === "function" ? opts.onLogEvent : () => { };
+      this.onStateChange = typeof opts.onStateChange === "function" ? opts.onStateChange : () => { };
       this.nowFn = typeof opts.nowFn === "function" ? opts.nowFn : () => Date.now();
 
       this.isShowing = false;
@@ -1899,7 +1957,7 @@ function createCoreModule() {
           this.isShowing = false;
           try {
             this.hideImageFn();
-          } catch (_) {}
+          } catch (_) { }
           this.onLogEvent("IMAGE_FLASH_HIDE", `🙈 Đã tự động ẩn lại Ảnh sau ${durLabel}s.`, { duration_sec: durSec });
           this._emitState();
         }, Math.round(durSec * 1000));
@@ -1923,7 +1981,7 @@ function createCoreModule() {
       if (shouldHide) {
         try {
           this.hideImageFn();
-        } catch (_) {}
+        } catch (_) { }
       }
       this._emitState();
     }
@@ -1940,7 +1998,7 @@ function createCoreModule() {
     _emitState() {
       try {
         this.onStateChange(this.getSnapshot());
-      } catch (_) {}
+      } catch (_) { }
     }
   }
 
@@ -1961,14 +2019,24 @@ function createCoreModule() {
     "dismiss"
   ]);
 
-  function dismissBlockingDialogsInDoc(doc) {
+  function dismissBlockingDialogsInDoc(doc, opts) {
     let clickedCount = 0;
     try {
       if (!doc || typeof doc.querySelectorAll !== "function") return 0;
+      const preserveAppeal = !opts || opts.preserveAppealModals !== false;
       const clickedSet = new Set();
+      const skippedContainers = [];
       const containers = doc.querySelectorAll(DIALOG_CONTAINER_SELECTOR);
       for (const container of containers) {
         if (!container || typeof container.querySelectorAll !== "function") continue;
+        const cTextLower = String(container.textContent || container.innerText || "").toLowerCase();
+        const isHardFatal = FATAL_KEYWORDS.some((kw) => cTextLower.includes(kw));
+        const isAppealableStrike =
+          preserveAppeal && APPEALABLE_STRIKE_KEYWORDS.some((kw) => cTextLower.includes(kw));
+        if (isHardFatal || isAppealableStrike) {
+          skippedContainers.push(container);
+          continue;
+        }
         const btns = container.querySelectorAll('button, [role="button"]');
         for (const btn of btns) {
           if (!btn || clickedSet.has(btn) || typeof btn.click !== "function") continue;
@@ -1978,7 +2046,7 @@ function createCoreModule() {
             try {
               btn.click();
               clickedCount += 1;
-            } catch (_) {}
+            } catch (_) { }
           }
         }
       }
@@ -1986,15 +2054,16 @@ function createCoreModule() {
       const iconBtns = doc.querySelectorAll('[class*="closeButton"], [class*="close-btn"], [aria-label="Close"], [aria-label="Đóng"]');
       for (const btn of iconBtns) {
         if (!btn || clickedSet.has(btn) || typeof btn.click !== "function") continue;
+        if (skippedContainers.some((c) => c && typeof c.contains === "function" && c.contains(btn))) continue;
         const label = String(btn.textContent || btn.innerText || "").trim().toLowerCase();
         if (label && !DISMISS_BTN_LABELS.has(label) && label !== "×" && label !== "x") continue;
         clickedSet.add(btn);
         try {
           btn.click();
           clickedCount += 1;
-        } catch (_) {}
+        } catch (_) { }
       }
-    } catch (_) {}
+    } catch (_) { }
     return clickedCount;
   }
 
@@ -2045,6 +2114,7 @@ function createCoreModule() {
         snap.restart_count_total || 0,
         snap.restarts_last_hour || 0,
         snap.last_violation_reason || "",
+        snap.last_ignored_perception_ts || 0,
         snap.current_video_name || "",
         snap.current_live_title || "",
         snap.last_video_switch_error || "",
@@ -2171,6 +2241,8 @@ function createCoreModule() {
     resolveIpcDirFromEnvAndArgv,
     classifyPerceptionPayload,
     classifyDomText,
+    isWithinEarlyAppealWindow,
+    EARLY_APPEAL_WINDOW_MS,
     isMainStudioWindow,
     createThrottledRunner,
     selectNextVideoFromList,
@@ -2214,7 +2286,8 @@ if (typeof process !== "undefined" && process.versions && process.versions.elect
       return;
     }
 
-    // Handle floating overlay & custom notification toast windows if hide_floating_overlay is enabled
+    // Handle floating overlay & desktop toast windows if hide_floating_overlay is enabled.
+    // TikTok's in-app Notification Center (bell icon -> System) is unaffected and still shows all strikes for appeal.
     const _curHref = (typeof location !== "undefined" && location.href ? String(location.href) : "").toLowerCase();
     const _isFloatingOverlay =
       _curHref.includes("livechatfloat") ||
@@ -2236,7 +2309,7 @@ if (typeof process !== "undefined" && process.versions && process.versions.elect
           if (typeof window !== "undefined") {
             window.close();
           }
-        } catch (_) {}
+        } catch (_) { }
       };
       setTimeout(checkAndHideOverlay, 300);
       setInterval(checkAndHideOverlay, 2500);
@@ -2264,7 +2337,7 @@ if (typeof process !== "undefined" && process.versions && process.versions.elect
         );
         fs.writeFileSync(tmp, payload, "utf8");
         fs.renameSync(tmp, alertPath);
-      } catch (_) {}
+      } catch (_) { }
       return;
     }
 
@@ -2420,7 +2493,7 @@ if (typeof process !== "undefined" && process.versions && process.versions.elect
           if (!fs.existsSync(ipcDir)) {
             fs.mkdirSync(ipcDir, { recursive: true });
           }
-        } catch (_) {}
+        } catch (_) { }
       }
 
       function atomicWriteJsonSync(filePath, obj) {
@@ -2432,11 +2505,11 @@ if (typeof process !== "undefined" && process.versions && process.versions.elect
             fs.writeFileSync(tmp, data, "utf8");
             fs.renameSync(tmp, filePath);
             return;
-          } catch (_) {}
+          } catch (_) { }
         }
         try {
           if (fs.existsSync(tmp)) fs.unlinkSync(tmp);
-        } catch (_) {}
+        } catch (_) { }
       }
 
       function safeReadJsonSync(filePath, fallback) {
@@ -2461,7 +2534,7 @@ if (typeof process !== "undefined" && process.versions && process.versions.elect
         };
         try {
           fs.appendFileSync(eventsPath, JSON.stringify(rec) + "\n", "utf8");
-        } catch (_) {}
+        } catch (_) { }
       }
 
       let lastConfigMtimeMs = -1;
@@ -2533,7 +2606,7 @@ if (typeof process !== "undefined" && process.versions && process.versions.elect
                 if (!ent.isFile() || ent.name.startsWith(".") || ent.name.startsWith("~")) continue;
                 if (VIDEO_EXTS.has(path.extname(ent.name).toLowerCase())) totalCount += 1;
               }
-            } catch (_) {}
+            } catch (_) { }
             window.postMessage(
               {
                 __source: "TT_AUTO_RESTART_PRELOAD",
@@ -2614,7 +2687,7 @@ if (typeof process !== "undefined" && process.versions && process.versions.elect
             const cmdObj = safeReadJsonSync(commandsPath, null);
             try {
               fs.unlinkSync(commandsPath);
-            } catch (_) {}
+            } catch (_) { }
             if (cmdObj && cmdObj.cmd) {
               window.postMessage(
                 { __source: "TT_AUTO_RESTART_PRELOAD", type: "EXEC_COMMAND", payload: cmdObj },
@@ -2622,7 +2695,7 @@ if (typeof process !== "undefined" && process.versions && process.versions.elect
               );
             }
           }
-        } catch (_) {}
+        } catch (_) { }
       }, 1000);
 
       // Inject Main-World Script once DOM is ready
@@ -2665,9 +2738,27 @@ if (typeof process !== "undefined" && process.versions && process.versions.elect
             }
 
             let domScanner = null;
+            function getAppealTimingOpts() {
+              const eng = typeof window !== 'undefined' ? window.__TT_AUTO_RESTART_ENGINE__ : null;
+              return {
+                liveStartedAt: eng ? eng.liveStartedAt : 0,
+                nowMs: Date.now(),
+                earlyAppealWindowMs: core.EARLY_APPEAL_WINDOW_MS || 15000,
+                engineState: eng ? eng.state : ''
+              };
+            }
             function closeAnyBlockingDialogs() {
               try {
-                core.dismissBlockingDialogsInDoc(document);
+                const eng = typeof window !== 'undefined' ? window.__TT_AUTO_RESTART_ENGINE__ : null;
+                const preserveAppeal =
+                  (eng && eng.state === 'PAUSED_FATAL') ||
+                  core.isWithinEarlyAppealWindow(
+                    eng ? eng.liveStartedAt : 0,
+                    Date.now(),
+                    core.EARLY_APPEAL_WINDOW_MS || 15000,
+                    eng ? eng.state : ''
+                  );
+                core.dismissBlockingDialogsInDoc(document, { preserveAppealModals: preserveAppeal });
                 if (domScanner) {
                   domScanner.markExistingAsStale(document);
                 }
@@ -3962,32 +4053,27 @@ if (typeof process !== "undefined" && process.versions && process.versions.elect
 
             // Layer 1A: Hook console.log for "【viewer limit】msg perception"
             const origConsoleLog = console.log;
-            let lastSilentNrLogTs = 0;
             console.log = function(...args) {
               try {
                 if (args[0] === '【viewer limit】msg perception' && args[1]) {
-                  const res = core.classifyPerceptionPayload(args[1], engine.config.filter_mode);
+                  const res = core.classifyPerceptionPayload(args[1], engine.config.filter_mode, getAppealTimingOpts());
                   if (res.category === 'FATAL') {
+                    const isAllNr = String(res.reason || '').startsWith('account_all_nr');
+                    if (isAllNr) {
+                      const rawP = args[1] || {};
+                      const dlg = rawP.dialog || rawP.perceptionDialogInfo || rawP.perceptionDialog || {};
+                      const rawMsg =
+                        (dlg.title && (dlg.title.defaultPattern || dlg.title.key) ? String(dlg.title.defaultPattern || dlg.title.key) : '') +
+                        (dlg.subTitle && (dlg.subTitle.defaultPattern || dlg.subTitle.key) ? ' — ' + String(dlg.subTitle.defaultPattern || dlg.subTitle.key) : '');
+                      recordRestrictionAlert('GẬY ALL_NR', res.reason, rawMsg || res.reason);
+                    } else {
+                      recordRestrictionAlert('FATAL', res.reason, '');
+                    }
                     engine.triggerFatal(res.reason);
                   } else if (res.category === 'RESTART') {
                     engine.triggerRestriction(res.reason, false);
                   } else if (res.category === 'IGNORE') {
                     engine.recordIgnoredPerception(res.reason);
-                    if (String(res.reason || '').startsWith('silent_numeric_nr_ids:') && Date.now() - lastSilentNrLogTs > 60000) {
-                      lastSilentNrLogTs = Date.now();
-                      const pi = (args[1] && (args[1].punishInfo || args[1].punish_info)) || {};
-                      postToPreload('APPEND_EVENT', {
-                        eventType: 'PERCEPTION_IGNORED',
-                        message: 'Đã bỏ qua gói tin mã số nội bộ đầu phiên (punishTypeId=3 không có cảnh báo/popup) -> Giữ nguyên LIVE.',
-                        extra: {
-                          punish_type_id: pi.punishTypeId ?? pi.punish_type_id ?? null,
-                          punish_type: String(pi.punishType || pi.punish_type || ''),
-                          punish_reason: String(pi.punishReason || pi.punish_reason || '').slice(0, 120),
-                          duration: pi.duration ?? null,
-                          show_reason: String(pi.showReason || '').slice(0, 80)
-                        }
-                      });
-                    }
                   }
                 }
               } catch (_) {}
@@ -4007,7 +4093,7 @@ if (typeof process !== "undefined" && process.versions && process.versions.elect
                       eventName === 'livesdk_warning_no_rec_anchor_pop'
                     ) {
                       if (!params || params.action_type === 'show' || !params.action_type) {
-                        const res = core.classifyPerceptionPayload(params || {}, engine.config.filter_mode);
+                        const res = core.classifyPerceptionPayload(params || {}, engine.config.filter_mode, getAppealTimingOpts());
                         if (res.category === 'FATAL') {
                           engine.triggerFatal(res.reason);
                         } else if (res.category === 'RESTART') {
@@ -4027,15 +4113,18 @@ if (typeof process !== "undefined" && process.versions && process.versions.elect
 
             // Layer 2: DOM MutationObserver for restriction modals & toasts (works even when minimized)
             // Uses WeakSet deduplication so a lingering/stale modal from a previous session can NEVER re-trigger!
+            // On FATAL (strike / captcha / access recall), keep the dialog open so the user can inspect & appeal!
             domScanner = core.createDomViolationScanner(
-              (txt) => core.classifyDomText(txt, engine.config.filter_mode),
+              (txt) => core.classifyDomText(txt, engine.config.filter_mode, getAppealTimingOpts()),
               (reason) => {
-                closeAnyBlockingDialogs();
+                if (engine.state === 'PAUSED_FATAL') return;
+                recordRestrictionAlert('FATAL', reason, '');
                 engine.triggerFatal(reason);
               },
               (reason) => {
-                closeAnyBlockingDialogs();
-                engine.triggerRestriction(reason, false, { source: 'dom' });
+                if (engine.triggerRestriction(reason, false, { source: 'dom' })) {
+                  closeAnyBlockingDialogs();
+                }
               }
             );
 

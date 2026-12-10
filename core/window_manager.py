@@ -195,6 +195,14 @@ def hide_floating_overlays() -> int:
         user32.GetWindowThreadProcessId(hwnd, ctypes.byref(pid))
         if not _is_studio_exe(_exe_name(pid.value)):
             return True
+        # Never hide strike/violation/appeal notification popups (only hide floating chat/data overlays)
+        t_len = user32.GetWindowTextLengthW(hwnd)
+        if t_len > 0:
+            t_buf = ctypes.create_unicode_buffer(t_len + 1)
+            user32.GetWindowTextW(hwnd, t_buf, t_len + 1)
+            tl = t_buf.value.lower()
+            if any(k in tl for k in ("notice", "notification", "violation", "warning", "appeal", "restrict", "health", "alert")):
+                return True
         user32.ShowWindow(hwnd, SW_HIDE)
         _hidden_overlay_hwnds.add(int(hwnd))
         count += 1

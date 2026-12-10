@@ -2515,59 +2515,58 @@ class TestHookLogic(unittest.TestCase):
         self.assertEqual(res.returncode, 0, msg=res.stdout + "\n" + res.stderr)
         self.assertIn("DELAYED_LAUNCH_RETRY_OK", res.stdout)
 
-    def test_silent_numeric_nr_id_list_without_dialog_is_ignored_while_real_room_nr_restarts(self):
-        """Regression: TikTok sends punishTypeId=3 with 24-25 numeric IDs (no dialog/toast) at t+2s on clean streams."""
+    def test_account_all_nr_strike_is_fatal_and_preserves_notification_popups(self):
+        """Account-level all_nr strike (LIVE visibility restricted) must pause as FATAL and keep strike popups visible for appeal."""
         hook_js = Path(__file__).resolve().parent.parent / "hook" / "auto_restart_hook.js"
         script = r"""
         const assert = require('assert');
+        const fs = require('fs');
         const core = require(process.argv[1]);
 
-        // 1. Silent numeric-ID list packet at t+2s (NO dialog, NO toast) -> MUST IGNORE!
-        const rSilent1 = core.classifyPerceptionPayload({
+        // 1. Exact captured TikTok all_nr account-health strike payload -> MUST be FATAL (stop loop, alert red badge!)
+        const rAllNr = core.classifyPerceptionPayload({
           punishInfo: {
             punishTypeId: 3,
-            punishType: 'nr',
-            punishReason: '94772,63697,93327,90531,97629,87402,64389,94853,90529,101075,99998,97059'
+            punishType: 'all_nr',
+            punishReason: '90531,64389,64402,64401,99104,86154,93327,90529,77064,87039,101075'
+          },
+          dialog: {
+            scene: 11,
+            title: { key: 'ttlive_bricHealth_popupTitle', defaultPattern: 'LIVE visibility restricted' },
+            subTitle: { key: 'ttlive_bricHealth_popupBody', defaultPattern: 'Your LIVE is not eligible for recommendation and is restricted in search results' }
           }
         }, 'strict_restriction');
-        assert.strictEqual(rSilent1.category, 'IGNORE', 'Silent numeric ID list with punishTypeId=3 must be IGNORED, got: ' + JSON.stringify(rSilent1));
+        assert.strictEqual(rAllNr.category, 'FATAL', 'Account-level all_nr strike must return FATAL, got: ' + JSON.stringify(rAllNr));
+        assert(rAllNr.reason.includes('account_all_nr'), 'Expected account_all_nr reason, got: ' + rAllNr.reason);
 
-        // Even in all_warnings mode, silent numeric ID list with no UI notice must NOT kill LIVE at t+2s
-        const rSilent2 = core.classifyPerceptionPayload({
-          punishInfo: {
-            punishTypeId: 3,
-            punishType: '',
-            punishReason: '94772,63697,93327,90531'
-          }
-        }, 'all_warnings');
-        assert.strictEqual(rSilent2.category, 'IGNORE', 'Silent numeric ID list must be IGNORED in all_warnings too');
-
-        // 2. Same numeric IDs WITH a visible dialog or toast -> MUST RESTART!
-        const rWithDialog = core.classifyPerceptionPayload({
-          punishInfo: { punishTypeId: 3, punishType: 'nr', punishReason: '94772,63697,93327' },
-          dialog: { title: { defaultPattern: 'Restricted' }, subTitle: { defaultPattern: 'Unoriginal content' } }
+        // 1b. Even bare all_nr punishType without dialog -> FATAL
+        const rAllNrBare = core.classifyPerceptionPayload({
+          punishInfo: { punishTypeId: 3, punishType: 'all_nr', punishReason: '90531,64389' }
         }, 'strict_restriction');
-        assert.strictEqual(rWithDialog.category, 'RESTART', 'Numeric IDs WITH visible dialog must RESTART');
+        assert.strictEqual(rAllNrBare.category, 'FATAL', 'Bare all_nr must return FATAL');
 
-        const rWithToast = core.classifyPerceptionPayload({
-          punishInfo: { punishTypeId: 3, punishType: 'nr', punishReason: '94772,63697,93327' },
-          toast: { defaultPattern: 'Your LIVE is not eligible for recommendation' }
+        // 2. Per-room room_nr restriction (like Studio 1 at 14:41) -> MUST STILL RESTART!
+        const rRoomNr = core.classifyPerceptionPayload({
+          punishInfo: { punishTypeId: 3, punishType: 'room_nr', punishReason: 'room_nr credit: 0' }
         }, 'strict_restriction');
-        assert.strictEqual(rWithToast.category, 'RESTART', 'Numeric IDs WITH visible toast must RESTART');
+        assert.strictEqual(rRoomNr.category, 'RESTART', 'Per-room room_nr must STILL RESTART');
 
-        // 3. Real room_nr restriction (like Studio 1 at 14:41) -> MUST STILL RESTART!
-        const rRealNr = core.classifyPerceptionPayload({
-          punishInfo: { punishTypeId: 3, punishType: 'nr', punishReason: 'room_nr credit: 0' }
-        }, 'strict_restriction');
-        assert.strictEqual(rRealNr.category, 'RESTART', 'Real room_nr credit: 0 must STILL RESTART');
-
-        // 4. Real ViewerLimit (punishTypeId=70) -> MUST STILL RESTART!
+        // 3. Real ViewerLimit (punishTypeId=70) -> MUST STILL RESTART!
         const rViewerLimit = core.classifyPerceptionPayload({
-          punishInfo: { punishTypeId: 70, punishReason: '94772,63697' }
+          punishInfo: { punishTypeId: 70, punishReason: 'unoriginal_content' }
         }, 'strict_restriction');
-        assert.strictEqual(rViewerLimit.category, 'RESTART', 'punishTypeId=70 ViewerLimit must ALWAYS RESTART');
+        assert.strictEqual(rViewerLimit.category, 'RESTART', 'punishTypeId=70 ViewerLimit must STILL RESTART');
 
-        console.log('SILENT_NUMERIC_NR_FILTER_OK');
+        // 4. Hook keeps floating desktop overlays hidden while raising red GẬY ALL_NR alert (user checks Notification Center)
+        const src = fs.readFileSync(process.argv[1], 'utf8');
+        const ovIdx = src.indexOf('const _isFloatingOverlay =');
+        assert(ovIdx > 0, 'Missing _isFloatingOverlay block');
+        const ovBlock = src.slice(ovIdx, ovIdx + 500);
+        assert(ovBlock.includes('interactive-notice'), 'Preload should still hide floating desktop notice popups when hide_floating_overlay is enabled');
+        assert(ovBlock.includes('custom-notification'), 'Preload should still hide floating custom-notification popups when hide_floating_overlay is enabled');
+        assert(src.includes('GẬY ALL_NR'), 'Hook must raise clear red GẬY ALL_NR alert badge on Profile card');
+
+        console.log('ALL_NR_STRIKE_AND_NOTIFICATION_PRESERVED_OK');
         """
         res = subprocess.run(
             ["node", "-e", script, str(hook_js)],
@@ -2577,7 +2576,168 @@ class TestHookLogic(unittest.TestCase):
             check=False,
         )
         self.assertEqual(res.returncode, 0, msg=res.stdout + "\n" + res.stderr)
-        self.assertIn("SILENT_NUMERIC_NR_FILTER_OK", res.stdout)
+        self.assertIn("ALL_NR_STRIKE_AND_NOTIFICATION_PRESERVED_OK", res.stdout)
+
+    def test_early_15s_all_nr_preserves_appeal_but_mid_session_restarts_and_clicks_ok(self):
+        """Option 1 (15s threshold):
+        - < 15s after LIVE start (or STARTING/unknown start): all_nr / Integrity & Authenticity is FATAL
+          and keeps [Appeal]/[OK] open (never auto-clicked OK or close icon).
+        - >= 15s after LIVE start (e.g. 10-50 min mid-session): all_nr / Integrity & Authenticity is RESTART
+          and auto-clicks [OK] + stops & restarts LIVE normally.
+        - Hard FATAL (CAPTCHA / LIVE access suspended) ALWAYS stays FATAL and is NEVER auto-dismissed even after 50 min.
+        """
+        hook_js = Path(__file__).resolve().parent.parent / "hook" / "auto_restart_hook.js"
+        script = r"""
+        const assert = require('assert');
+        const fs = require('fs');
+        const core = require(process.argv[1]);
+
+        assert.strictEqual(typeof core.isWithinEarlyAppealWindow, 'function', 'Expected isWithinEarlyAppealWindow export');
+
+        const baseNow = 1796900000000;
+        const allNrPayload = {
+          punishInfo: {
+            punishTypeId: 3,
+            punishType: 'all_nr',
+            punishReason: '90531,64389,64402,64401'
+          },
+          dialog: {
+            scene: 11,
+            title: { key: 'ttlive_bricHealth_popupTitle', defaultPattern: 'LIVE visibility restricted' },
+            subTitle: {
+              key: 'ttlive_bricHealth_popupBody',
+              defaultPattern: 'Your LIVE is not eligible for recommendation and is restricted in search results, as we have detected suspicious activity that may violate our Integrity and Authenticity policies.'
+            }
+          }
+        };
+        const modalTextEn =
+          'LIVE visibility restricted Your LIVE is not eligible for recommendation and is restricted in search results, ' +
+          'as we have detected suspicious activity that may violate our Integrity and Authenticity policies. ' +
+          'If you think we made a mistake, you can appeal the decision for reconsideration.';
+        const modalTextVi =
+          'Khả năng hiển thị phiên LIVE bị hạn chế. Chúng tôi phát hiện hoạt động đáng ngờ có thể vi phạm chính sách Tính toàn vẹn và tính xác thực.';
+
+        // 1. Early (< 15s): at 4s, 14.9s, unknown start (0), or STARTING -> FATAL!
+        const r4s = core.classifyPerceptionPayload(allNrPayload, 'strict_restriction', {
+          liveStartedAt: baseNow - 4000, nowMs: baseNow, earlyAppealWindowMs: 15000, engineState: 'LIVE'
+        });
+        assert.strictEqual(r4s.category, 'FATAL', 'all_nr at 4s must be FATAL, got: ' + JSON.stringify(r4s));
+
+        const r14s = core.classifyPerceptionPayload(allNrPayload, 'strict_restriction', {
+          liveStartedAt: baseNow - 14900, nowMs: baseNow, earlyAppealWindowMs: 15000, engineState: 'LIVE'
+        });
+        assert.strictEqual(r14s.category, 'FATAL', 'all_nr at 14.9s must be FATAL, got: ' + JSON.stringify(r14s));
+
+        const rStarting = core.classifyPerceptionPayload(allNrPayload, 'strict_restriction', {
+          liveStartedAt: baseNow - 1200000, nowMs: baseNow, earlyAppealWindowMs: 15000, engineState: 'STARTING'
+        });
+        assert.strictEqual(rStarting.category, 'FATAL', 'all_nr during STARTING must be FATAL even if old liveStartedAt exists');
+
+        const d4sEn = core.classifyDomText(modalTextEn, 'strict_restriction', {
+          liveStartedAt: baseNow - 4000, nowMs: baseNow, earlyAppealWindowMs: 15000, engineState: 'LIVE'
+        });
+        assert.strictEqual(d4sEn.category, 'FATAL', 'English DOM modal at 4s must be FATAL, got: ' + JSON.stringify(d4sEn));
+
+        const d4sVi = core.classifyDomText(modalTextVi, 'strict_restriction', {
+          liveStartedAt: baseNow - 4000, nowMs: baseNow, earlyAppealWindowMs: 15000, engineState: 'LIVE'
+        });
+        assert.strictEqual(d4sVi.category, 'FATAL', 'Vietnamese DOM modal at 4s must be FATAL, got: ' + JSON.stringify(d4sVi));
+
+        // 2. Mid-session (>= 15s): at 15s and at 20 minutes -> RESTART!
+        const r15s = core.classifyPerceptionPayload(allNrPayload, 'strict_restriction', {
+          liveStartedAt: baseNow - 15000, nowMs: baseNow, earlyAppealWindowMs: 15000, engineState: 'LIVE'
+        });
+        assert.strictEqual(r15s.category, 'RESTART', 'all_nr at 15s must be RESTART, got: ' + JSON.stringify(r15s));
+
+        const r20m = core.classifyPerceptionPayload(allNrPayload, 'strict_restriction', {
+          liveStartedAt: baseNow - 20 * 60 * 1000, nowMs: baseNow, earlyAppealWindowMs: 15000, engineState: 'LIVE'
+        });
+        assert.strictEqual(r20m.category, 'RESTART', 'all_nr at 20m must be RESTART, got: ' + JSON.stringify(r20m));
+
+        const d20mEn = core.classifyDomText(modalTextEn, 'strict_restriction', {
+          liveStartedAt: baseNow - 20 * 60 * 1000, nowMs: baseNow, earlyAppealWindowMs: 15000, engineState: 'LIVE'
+        });
+        assert.strictEqual(d20mEn.category, 'RESTART', 'English DOM modal at 20m must be RESTART, got: ' + JSON.stringify(d20mEn));
+
+        // 3. Hard FATAL (CAPTCHA / LIVE access suspended) stays FATAL even at 30 minutes!
+        const rCap30m = core.classifyDomText('Verify you are human - Captcha required', 'strict_restriction', {
+          liveStartedAt: baseNow - 30 * 60 * 1000, nowMs: baseNow, earlyAppealWindowMs: 15000, engineState: 'LIVE'
+        });
+        assert.strictEqual(rCap30m.category, 'FATAL', 'CAPTCHA at 30m must STILL be FATAL');
+
+        // 4. dismissBlockingDialogsInDoc respects preserveAppealModals flag
+        function makeDoc(txt) {
+          const state = { appeal: 0, ok: 0, closeIcon: 0 };
+          const appealBtn = { textContent: 'Appeal', innerText: 'Appeal', click() { state.appeal++; } };
+          const okBtn = { textContent: 'OK', innerText: 'OK', click() { state.ok++; } };
+          const closeIconBtn = { textContent: '×', innerText: '×', click() { state.closeIcon++; } };
+          const node = {
+            textContent: txt,
+            innerText: txt,
+            contains(el) { return el === appealBtn || el === okBtn || el === closeIconBtn; },
+            querySelectorAll(sel) { return sel.includes('button') ? [appealBtn, okBtn] : []; }
+          };
+          const doc = {
+            querySelectorAll(sel) {
+              if (sel.includes('closeButton') || sel.includes('aria-label')) return [closeIconBtn];
+              if (sel.includes('dialog') || sel.includes('modal') || sel.includes('Modal') || sel.includes('Dialog')) return [node];
+              return [];
+            }
+          };
+          return { doc, state };
+        }
+
+        const earlyCase = makeDoc(modalTextEn);
+        assert.strictEqual(core.dismissBlockingDialogsInDoc(earlyCase.doc, { preserveAppealModals: true }), 0);
+        assert.strictEqual(earlyCase.state.ok, 0);
+        assert.strictEqual(earlyCase.state.closeIcon, 0);
+
+        const midCase = makeDoc(modalTextEn);
+        assert.strictEqual(core.dismissBlockingDialogsInDoc(midCase.doc, { preserveAppealModals: false }), 2);
+        assert.strictEqual(midCase.state.ok, 1, 'Mid-session (>=15s) all_nr modal must click OK');
+        assert.strictEqual(midCase.state.appeal, 0, 'Must NEVER auto-click Appeal');
+
+        const hardFatalCase = makeDoc('Your LIVE access has been suspended due to severe violation.');
+        assert.strictEqual(core.dismissBlockingDialogsInDoc(hardFatalCase.doc, { preserveAppealModals: false }), 0);
+        assert.strictEqual(hardFatalCase.state.ok, 0, 'Hard FATAL modal must NEVER be auto-dismissed');
+        assert.strictEqual(hardFatalCase.state.closeIcon, 0, 'Hard FATAL close icon must NEVER be auto-clicked');
+
+        // 5. AutoRestartEngine resets liveStartedAt to 0 when entering STARTING
+        const eng = new core.AutoRestartEngine({
+          isLiveFn: () => false,
+          stopLiveFn: () => {},
+          startLiveFn: () => {},
+          onStateChange: () => {},
+          onLogEvent: () => {}
+        });
+        eng.liveStartedAt = baseNow - 20 * 60 * 1000;
+        eng.manualStartLive();
+        assert.strictEqual(eng.state, 'STARTING');
+        assert.strictEqual(eng.liveStartedAt, 0, 'manualStartLive must reset liveStartedAt to 0');
+        eng._clearTimers();
+
+        // 6. Layer 2 domScanner onRestart must check engine.triggerRestriction(...) BEFORE calling closeAnyBlockingDialogs()
+        const src = fs.readFileSync(process.argv[1], 'utf8');
+        const domIdx = src.indexOf('domScanner = core.createDomViolationScanner(');
+        assert(domIdx > 0, 'Missing domScanner initialization');
+        const domBlock = src.slice(domIdx, domIdx + 650);
+        const trigPos = domBlock.indexOf('engine.triggerRestriction(');
+        const closePos = domBlock.indexOf('closeAnyBlockingDialogs()');
+        assert(trigPos > 0 && closePos > 0, 'Expected both triggerRestriction and closeAnyBlockingDialogs in domScanner');
+        assert(trigPos < closePos, 'domScanner onRestart must only call closeAnyBlockingDialogs() AFTER engine.triggerRestriction() returns true!');
+        assert(src.includes('EARLY_APPEAL_WINDOW_MS = 15000'), 'Expected 15s early appeal window constant in hook');
+
+        console.log('EARLY_15S_VS_MID_SESSION_ALL_NR_OK');
+        """
+        res = subprocess.run(
+            ["node", "-e", script, str(hook_js)],
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            check=False,
+        )
+        self.assertEqual(res.returncode, 0, msg=res.stdout + "\n" + res.stderr)
+        self.assertIn("EARLY_15S_VS_MID_SESSION_ALL_NR_OK", res.stdout)
 
 
 if __name__ == "__main__":
