@@ -1732,6 +1732,7 @@ function createCoreModule() {
       this.nowFn = typeof opts.nowFn === "function" ? opts.nowFn : () => Date.now();
 
       this.isShowing = false;
+      this.manualShowing = false;
       this.flashCount = 0;
       this.lastTriggeredAtTs = 0;
       this.cooldownUntilTs = 0;
@@ -1745,7 +1746,7 @@ function createCoreModule() {
     }
 
     onLiveStateChange(isLive) {
-      if (!isLive && this.isShowing) {
+      if (!isLive && (this.isShowing || this.manualShowing)) {
         this._cancelFlash(true);
       }
     }
@@ -1753,7 +1754,7 @@ function createCoreModule() {
     evaluateViewers(isLive, viewerCount) {
       if (!isLive) return false;
       if (!this.config.image_flash_on_viewers_enabled) return false;
-      if (this.isShowing) return false;
+      if (this.isShowing || this.manualShowing) return false;
       if (viewerCount === null || viewerCount === undefined || viewerCount === "") return false;
       const vNum = Number(viewerCount);
       if (!Number.isFinite(vNum) || vNum < 0) return false;
@@ -1792,6 +1793,47 @@ function createCoreModule() {
           : Number(this.config.image_flash_duration_sec);
       const durSec = Number.isFinite(rawDur) && rawDur > 0 ? Math.min(300, Math.max(0.01, rawDur)) : 5;
       this._startFlash(durSec, true, { duration_sec: durSec });
+      return true;
+    }
+
+    setManualVisible(visible) {
+      const wantShow = Boolean(visible);
+      if (this._hideTimer) {
+        clearTimeout(this._hideTimer);
+        this._hideTimer = null;
+      }
+      this._flashToken += 1;
+      const token = this._flashToken;
+      this.isShowing = false;
+      this.manualShowing = wantShow;
+      this.onLogEvent(
+        wantShow ? "IMAGE_MANUAL_SHOW" : "IMAGE_MANUAL_HIDE",
+        wantShow
+          ? "🖼️ Người dùng chủ động BẬT hiện Ảnh full màn hình (giữ nguyên tới khi bấm ẩn)."
+          : "🙈 Người dùng chủ động ẨN Ảnh full màn hình.",
+        { visible: wantShow }
+      );
+      this._emitState();
+
+      let opRes;
+      try {
+        opRes = wantShow ? this.showImageFn() : this.hideImageFn();
+      } catch (_) {
+        opRes = false;
+      }
+
+      const finish = (ok) => {
+        if (token !== this._flashToken) return;
+        if (wantShow && ok === false) {
+          this.manualShowing = false;
+        }
+        this._emitState();
+      };
+      if (opRes && typeof opRes.then === "function") {
+        opRes.then((ok) => finish(ok)).catch(() => finish(false));
+      } else {
+        finish(opRes);
+      }
       return true;
     }
 
@@ -1858,6 +1900,7 @@ function createCoreModule() {
       }
       this._flashToken += 1;
       this.isShowing = false;
+      this.manualShowing = false;
       if (shouldHide) {
         try {
           this.hideImageFn();
@@ -1869,6 +1912,7 @@ function createCoreModule() {
     getSnapshot() {
       return {
         image_flash_showing: this.isShowing,
+        image_manual_showing: this.manualShowing,
         image_flash_count: this.flashCount,
         image_flash_cooldown_until_ts: this.cooldownUntilTs
       };
@@ -1992,6 +2036,8 @@ function createCoreModule() {
         snap.next_chat_at_ts || 0,
         snap.last_chat_error || "",
         Boolean(snap.image_flash_showing),
+        Boolean(snap.image_manual_showing),
+        Boolean(snap.hidden_image_visible),
         snap.image_flash_count || 0,
         snap.image_flash_cooldown_until_ts || 0,
         snap.canvas_preview_on === undefined ? null : Boolean(snap.canvas_preview_on),
@@ -3548,6 +3594,22 @@ if (typeof process !== "undefined" && process.versions && process.versions.elect
               });
             }
 
+            function readHiddenImageVisible() {
+              try {
+                const svc = resolveStudioService();
+                if (svc && svc.source && svc.source.sceneSource) {
+                  const sceneMap = svc.source.sceneSource.getSnapshot ? svc.source.sceneSource.getSnapshot() : null;
+                  const curScene = svc.source.currentScene && svc.source.currentScene.getSnapshot ? svc.source.currentScene.getSnapshot() : null;
+                  const prefName = String((engine && engine.config && engine.config.hidden_image_source_name) || '').trim();
+                  const target = core.findTargetImageSource(sceneMap, curScene, prefName);
+                  if (target && target.id) {
+                    return target.visible !== false;
+                  }
+                }
+              } catch (_) {}
+              return Boolean(imageFlashCtrl && (imageFlashCtrl.isShowing || imageFlashCtrl.manualShowing));
+            }
+
             function buildCombinedSnapshot(baseSnap) {
               const snap = baseSnap || engine.getStateSnapshot();
               const merged = Object.assign(
@@ -3558,6 +3620,7 @@ if (typeof process !== "undefined" && process.versions && process.versions.elect
               );
               merged.hook_version = '${HOOK_VERSION}';
               merged.canvas_preview_on = readCanvasPreviewOn();
+              merged.hidden_image_visible = readHiddenImageVisible();
               merged.channel_info = readChannelInfo();
               merged.violation_summary = Object.assign({}, cachedViolationSummary);
               merged.live_stats = readLiveStats(snap.status === 'LIVE', engine ? engine.liveStartedAt : 0);
@@ -3587,26 +3650,35 @@ if (typeof process !== "undefined" && process.versions && process.versions.elect
                 const sceneMap = svc.source.sceneSource.getSnapshot ? svc.source.sceneSource.getSnapshot() : null;
                 const curScene = svc.source.currentScene && svc.source.currentScene.getSnapshot ? svc.source.currentScene.getSnapshot() : null;
                 const prefName = String((engine && engine.config && engine.config.hidden_image_source_name) || '').trim();
-                const target = core.findTargetImageSource(sceneMap, curScene, prefName);
+                let target = core.findTargetImageSource(sceneMap, curScene, prefName);
+                if ((!target || !target.id) && visible && engine && engine.config && String(engine.config.hidden_image_library_dir || '').trim()) {
+                  await ensureHiddenImageBeforeStart();
+                  const freshMap = svc.source.sceneSource.getSnapshot ? svc.source.sceneSource.getSnapshot() : null;
+                  const freshScene = svc.source.currentScene && svc.source.currentScene.getSnapshot ? svc.source.currentScene.getSnapshot() : curScene;
+                  target = core.findTargetImageSource(freshMap, freshScene, prefName);
+                }
                 if (!target || !target.id) {
                   if (visible) {
                     postToPreload('APPEND_EVENT', {
                       eventType: 'IMAGE_FLASH_ERROR',
-                      message: 'Không tìm thấy nguồn Ảnh trong Scene để hiện! Hãy bấm "Thêm / Đổi Ảnh Ẩn Ngay" trước.',
+                      message: 'Không tìm thấy nguồn Ảnh trong Scene để hiện! Hãy chọn thư mục Ảnh Ẩn trước.',
                       extra: {}
                     });
                   }
                   return false;
                 }
+                let ok = false;
                 if (typeof svc.source.toggleVisible === 'function') {
                   await svc.source.toggleVisible(target.id, { visible: Boolean(visible), recordHistory: false });
-                  return true;
-                }
-                if (typeof svc.source.updateSource === 'function') {
+                  ok = true;
+                } else if (typeof svc.source.updateSource === 'function') {
                   await svc.source.updateSource(target.id, { visible: Boolean(visible) });
-                  return true;
+                  ok = true;
                 }
-                return false;
+                if (ok) {
+                  publishStateSnapshot(null, true);
+                }
+                return ok;
               } catch (err) {
                 postToPreload('APPEND_EVENT', {
                   eventType: 'IMAGE_FLASH_ERROR',
@@ -4522,6 +4594,14 @@ if (typeof process !== "undefined" && process.versions && process.versions.elect
                 } else if (cmd === 'TEST_IMAGE_FLASH') {
                   if (imageFlashCtrl) {
                     imageFlashCtrl.triggerManualTest(msg.payload.duration_sec);
+                  }
+                } else if (cmd === 'SET_HIDDEN_IMAGE_VISIBLE') {
+                  if (imageFlashCtrl) {
+                    imageFlashCtrl.setManualVisible(Boolean(msg.payload.visible));
+                  }
+                } else if (cmd === 'TOGGLE_HIDDEN_IMAGE_VISIBLE') {
+                  if (imageFlashCtrl) {
+                    imageFlashCtrl.setManualVisible(!readHiddenImageVisible());
                   }
                 } else if (cmd === 'APPLY_HIDDEN_IMAGE' && msg.payload.image_path) {
                   applyHiddenFullscreenImage(

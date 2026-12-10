@@ -688,6 +688,8 @@ class MultiProfileTabController:
         self._channel_ids: dict[int, str] = {}
         self._follower_counts: dict[int, int] = {}
         self._is_live_map: dict[int, bool] = {}
+        self._image_visible_map: dict[int, bool] = {}
+        self._image_toggle_hold_until: dict[int, float] = {}
         self._last_profile_states: dict[int, dict[str, Any]] = {}
         self._pending_auto_live: dict[int, threading.Event] = {}
         self._batch_live_cancel: threading.Event | None = None
@@ -1000,10 +1002,11 @@ class MultiProfileTabController:
         _b(btns, "🔄", lambda pid=p_id: self._send_cmd(pid, "TEST_RESTART"), C_AMBER)
         _b(btns, "🌐", lambda pid=p_id: self._open_channel(pid), C_BORDER, C_SEL)
 
+        btns_row2 = tk.Frame(card, bg=C_CARD)
+        btns_row2.pack(fill=tk.X, pady=(4, 0))
+        btn_image = _b(btns_row2, "🖼️ Hiện ảnh", lambda pid=p_id: self._toggle_hidden_image(pid), "#4c1d95", "#ffffff")
         if not is_default:
-            btns_row2 = tk.Frame(card, bg=C_CARD)
-            btns_row2.pack(fill=tk.X, pady=(4, 0))
-            _b(btns_row2, "🌐 Sửa Proxy / Tên", lambda pid=p_id: self._edit_profile(pid), C_BLUE, "#ffffff")
+            _b(btns_row2, "🌐 Sửa Proxy", lambda pid=p_id: self._edit_profile(pid), C_BLUE, "#ffffff")
             _b(btns_row2, "⏰ Hẹn giờ", lambda pid=p_id: self._set_timer(pid), C_BORDER, C_TEXT)
             _b(btns_row2, "🧹", lambda pid=p_id: self._wipe_profile(pid), C_BORDER, C_TEXT)
             _b(btns_row2, "🗑", lambda pid=p_id: self._delete_profile(pid), C_RED)
@@ -1039,6 +1042,7 @@ class MultiProfileTabController:
             "lbl_timer": lbl_timer,
             "btns": btns,
             "btn_live": btn_live,
+            "btn_image": btn_image,
         }
 
     def _select_profile(self, p_id: int) -> None:
@@ -1600,7 +1604,40 @@ class MultiProfileTabController:
         else:
             self.start_live_or_launch(p_id)
 
-    def _send_cmd(self, p_id: int, cmd: str) -> None:
+    def _toggle_hidden_image(self, p_id: int) -> None:
+        pid = int(p_id)
+        want_visible = not bool(self._image_visible_map.get(pid, False))
+        if pid == 0:
+            ipc, logs = self._default_ipc_and_logs()
+            label = "Studio Gốc"
+        else:
+            prof = self.manager.get_profile(pid)
+            if not prof:
+                return
+            ipc, logs = prof.ipc_dir, prof.logs_dir
+            label = prof.name
+
+        self._image_visible_map[pid] = want_visible
+        self._image_toggle_hold_until[pid] = time.time() + 2.5
+        wd = self._cards.get(pid)
+        if wd and wd.get("btn_image"):
+            try:
+                wd["btn_image"].configure(
+                    text="🙈 Đang hiện" if want_visible else "🖼️ Hiện ảnh",
+                    bg="#d97706" if want_visible else "#4c1d95",
+                )
+            except Exception:
+                pass
+
+        self.monitor.get_watcher(f"p_{pid}", label, ipc, logs).issue_command(
+            "SET_HIDDEN_IMAGE_VISIBLE",
+            {"visible": want_visible},
+        )
+        action_txt = "BẬT hiện Ảnh (giữ nguyên tới khi bấm ẩn)" if want_visible else "ẨN Ảnh"
+        append_event_log(ipc, "USER_TOGGLE_HIDDEN_IMAGE", f"Đã gửi lệnh {action_txt} cho '{label}'.", {"visible": want_visible})
+        self._set_status(f"{'🖼️' if want_visible else '🙈'} [{label}] Đã gửi lệnh {action_txt}.")
+
+    def _send_cmd(self, p_id: int, cmd: str, extra: dict[str, Any] | None = None) -> None:
         if p_id == 0:
             ipc, logs = self._default_ipc_and_logs()
             label = "Studio Gốc"
@@ -1610,7 +1647,7 @@ class MultiProfileTabController:
                 return
             ipc, logs = prof.ipc_dir, prof.logs_dir
             label = prof.name
-        self.monitor.get_watcher(f"p_{p_id}", label, ipc, logs).issue_command(cmd)
+        self.monitor.get_watcher(f"p_{p_id}", label, ipc, logs).issue_command(cmd, extra)
         append_event_log(ipc, "MANUAL_CMD", f"Đã gửi lệnh {cmd} tới '{label}'.", {})
         self._set_status(f"Đã gửi lệnh {cmd} tới '{label}'.")
 
@@ -1948,6 +1985,30 @@ class MultiProfileTabController:
                     btn_live.configure(text="⏹ Dừng LIVE", bg="#b91c1c")
                 else:
                     btn_live.configure(text="🔴 Phát LIVE", bg="#fe2c55")
+            btn_image = wd.get("btn_image")
+            if btn_image:
+                if not is_run:
+                    img_vis = False
+                    self._image_visible_map[pid] = False
+                    self._image_toggle_hold_until.pop(pid, None)
+                else:
+                    reported_vis = bool(
+                        st.get("hidden_image_visible")
+                        or st.get("image_flash_showing")
+                        or st.get("image_manual_showing")
+                    )
+                    hold_until = self._image_toggle_hold_until.get(pid, 0.0)
+                    if now < hold_until and reported_vis != bool(self._image_visible_map.get(pid, False)):
+                        img_vis = bool(self._image_visible_map.get(pid, False))
+                    else:
+                        img_vis = reported_vis
+                        self._image_visible_map[pid] = img_vis
+                        if hold_until > 0.0:
+                            self._image_toggle_hold_until.pop(pid, None)
+                btn_image.configure(
+                    text="🙈 Đang hiện" if img_vis else "🖼️ Hiện ảnh",
+                    bg="#d97706" if img_vis else "#4c1d95",
+                )
             rcnt = int(st.get("restart_count_total") or 0)
             ch = st.get("channel_info") if isinstance(st.get("channel_info"), dict) else {}
             uid = clean_unique_id(ch.get("unique_id", "")) or self._channel_ids.get(pid, "")

@@ -282,6 +282,96 @@ class TestFleetOps(unittest.TestCase):
         self.assertIn("var_ram_watchdog_limit_mb", gui_src)
         self.assertIn("var_batch_start_stagger_sec", gui_src)
 
+    def test_manual_hidden_image_toggle_hook_and_card_ui(self):
+        import subprocess
+
+        hook_js = Path(__file__).resolve().parent.parent / "hook" / "auto_restart_hook.js"
+        script = r"""
+        const assert = require('assert');
+        const fs = require('fs');
+        const core = require(process.argv[1]);
+
+        (async () => {
+          let visibleState = false;
+          const events = [];
+          const ctrl = new core.ViewerImageFlashController({
+            config: {
+              image_flash_on_viewers_enabled: true,
+              image_flash_viewer_threshold: 50,
+              image_flash_duration_sec: 0.08,
+              image_flash_cooldown_min: 0
+            },
+            showImageFn: () => { visibleState = true; return true; },
+            hideImageFn: () => { visibleState = false; return true; },
+            onLogEvent: (t) => events.push(t)
+          });
+
+          assert.strictEqual(typeof ctrl.setManualVisible, 'function', 'Expected setManualVisible method');
+
+          // 1. Auto-flash starts -> user clicks manual show -> must cancel auto-hide timer and STAY visible!
+          assert.strictEqual(ctrl.evaluateViewers(true, 60), true);
+          assert.strictEqual(visibleState, true);
+          ctrl.setManualVisible(true);
+          assert.strictEqual(ctrl.manualShowing, true);
+          await new Promise((r) => setTimeout(r, 140));
+          assert.strictEqual(visibleState, true, 'Manual show must NOT be auto-hidden by prior flash timer');
+          // While manually showing, evaluateViewers must yield (return false)
+          assert.strictEqual(ctrl.evaluateViewers(true, 100), false);
+
+          // 2. Manual hide turns image OFF immediately
+          ctrl.setManualVisible(false);
+          assert.strictEqual(ctrl.manualShowing, false);
+          assert.strictEqual(visibleState, false);
+
+          // 3. Manual show auto-hides safely when LIVE ends
+          ctrl.setManualVisible(true);
+          assert.strictEqual(visibleState, true);
+          ctrl.onLiveStateChange(false);
+          assert.strictEqual(ctrl.manualShowing, false);
+          assert.strictEqual(visibleState, false, 'Ending LIVE must auto-hide manually shown image');
+
+          // 4. State write gate immediately flushes when hidden_image_visible flips
+          let now = 10000;
+          const gate = core.createStateWriteGate(4000, () => now);
+          const snapA = { status: 'LIVE', is_live: true, hidden_image_visible: false };
+          assert.strictEqual(gate.shouldWrite(snapA, false), true);
+          now += 500;
+          assert.strictEqual(gate.shouldWrite(snapA, false), false);
+          now += 200;
+          assert.strictEqual(
+            gate.shouldWrite({ status: 'LIVE', is_live: true, hidden_image_visible: true }, false),
+            true,
+            'Flipping hidden_image_visible must flush state.json immediately'
+          );
+
+          // 5. Hook source wires SET_HIDDEN_IMAGE_VISIBLE and hidden_image_visible
+          const src = fs.readFileSync(process.argv[1], 'utf8');
+          assert(src.includes('SET_HIDDEN_IMAGE_VISIBLE'), 'Missing SET_HIDDEN_IMAGE_VISIBLE command handler');
+          assert(src.includes('hidden_image_visible'), 'Missing hidden_image_visible in state snapshot');
+
+          console.log('MANUAL_HIDDEN_IMAGE_TOGGLE_HOOK_OK');
+          process.exit(0);
+        })().catch((err) => {
+          console.error(err);
+          process.exit(1);
+        });
+        """
+        res = subprocess.run(
+            ["node", "-e", script, str(hook_js)],
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            check=False,
+        )
+        self.assertEqual(res.returncode, 0, msg=res.stdout + "\n" + res.stderr)
+        self.assertIn("MANUAL_HIDDEN_IMAGE_TOGGLE_HOOK_OK", res.stdout)
+
+        mp_src = (Path(__file__).resolve().parent.parent / "core" / "multi_profile_ui.py").read_text(encoding="utf-8")
+        self.assertIn("SET_HIDDEN_IMAGE_VISIBLE", mp_src)
+        self.assertIn("btn_image", mp_src)
+        self.assertIn("🖼️ Hiện ảnh", mp_src)
+        self.assertIn("🙈 Đang hiện", mp_src)
+
 
 if __name__ == "__main__":
     unittest.main()
