@@ -113,7 +113,7 @@ class TestFollowerGoalStop(unittest.TestCase):
         assert.strictEqual(engine.state, 'IDLE');
 
         // Also check STOP_FOLLOWER_GOAL command wiring in Main World script
-        const src = fs.readFileSync(process.argv[1], 'utf8');
+        const src = core.readFullHookSource();
         assert(src.includes("cmd === 'STOP_FOLLOWER_GOAL'"), 'Expected STOP_FOLLOWER_GOAL handler in Main World');
         assert(src.includes('PAUSED_GOAL'), 'Expected PAUSED_GOAL status handling in Main World');
         console.log('FOLLOWER_GOAL_JS_OK');

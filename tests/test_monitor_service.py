@@ -192,6 +192,36 @@ class TestMonitorService(unittest.TestCase):
             )
             self.assertFalse((ipc_dir / "commands.json").exists(), "Layer 3 must NOT issue TRIGGER_RESTART")
 
+    def test_issue_command_queues_rapid_commands_and_no_dual_main_thread_watcher(self):
+        """Fix #4 (commands.json FIFO queue) & Fix #3 (no duplicate self.watcher.poll_once on UI thread)."""
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            ipc_dir = root / "ipc"
+            logs_dir = root / "logs"
+            ipc_dir.mkdir(parents=True, exist_ok=True)
+            logs_dir.mkdir(parents=True, exist_ok=True)
+
+            watcher = LogWatcher(ipc_dir=ipc_dir, logs_dir=logs_dir, async_alerts=False)
+            watcher.issue_command("SWITCH_VIDEO", {"video_path": "a.mp4"})
+            watcher.issue_command("START_LIVE")
+            watcher.issue_command("SET_HIDDEN_IMAGE_VISIBLE", {"visible": True})
+
+            doc = safe_read_json(ipc_dir / "commands.json", default={})
+            # Top-level cmd stays backward-compatible with latest command
+            self.assertEqual(doc.get("cmd"), "SET_HIDDEN_IMAGE_VISIBLE")
+            # Queue preserves all 3 commands in exact FIFO order without overwriting!
+            q = doc.get("queue")
+            self.assertIsInstance(q, list)
+            self.assertEqual([item.get("cmd") for item in q], ["SWITCH_VIDEO", "START_LIVE", "SET_HIDDEN_IMAGE_VISIBLE"])
+            self.assertEqual(q[0].get("video_path"), "a.mp4")
+
+        # Fix #3: tiktok_auto_restart.py _poll_loop must NOT call self.watcher.poll_once on UI thread
+        gui_src = (Path(__file__).resolve().parent.parent / "tiktok_auto_restart.py").read_text(encoding="utf-8")
+        poll_idx = gui_src.find("def _poll_loop(self):")
+        self.assertGreater(poll_idx, 0)
+        poll_body = gui_src[poll_idx : poll_idx + 600]
+        self.assertNotIn("self.watcher.poll_once(", poll_body)
+
 
 if __name__ == "__main__":
     unittest.main()

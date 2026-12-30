@@ -71,6 +71,31 @@ def send_telegram_alert(
         return {"success": False, "error": str(e)}
 
 
+_CMD_LOCKS_GUARD = threading.Lock()
+_CMD_LOCKS: dict[str, threading.Lock] = {}
+
+
+def _get_cmd_lock(ipc_dir: Path) -> threading.Lock:
+    key = str(Path(ipc_dir).resolve())
+    with _CMD_LOCKS_GUARD:
+        lock = _CMD_LOCKS.get(key)
+        if lock is None:
+            lock = threading.Lock()
+            _CMD_LOCKS[key] = lock
+        return lock
+
+
+def _extract_existing_cmd_queue(raw: Any) -> list[dict[str, Any]]:
+    if not isinstance(raw, dict):
+        return []
+    q = raw.get("queue")
+    if isinstance(q, list):
+        return [dict(item) for item in q if isinstance(item, dict) and item.get("cmd")]
+    if raw.get("cmd"):
+        return [{k: v for k, v in raw.items() if k != "queue"}]
+    return []
+
+
 class LogWatcher:
     """
     Layer 3 External Monitor:
@@ -143,7 +168,16 @@ class LogWatcher:
             "ts": int(time.time() * 1000),
             **(payload or {}),
         }
-        atomic_write_json(self.ipc_dir / "commands.json", cmd_obj)
+        cmd_path = self.ipc_dir / "commands.json"
+        with _get_cmd_lock(self.ipc_dir):
+            existing = safe_read_json(cmd_path, default={}) if cmd_path.exists() else {}
+            queue = _extract_existing_cmd_queue(existing)
+            queue.append(cmd_obj)
+            if len(queue) > 20:
+                queue = queue[-20:]
+            doc = dict(cmd_obj)
+            doc["queue"] = queue
+            atomic_write_json(cmd_path, doc)
         return cmd_obj
 
     def _find_latest_renderer_log(self) -> Path | None:

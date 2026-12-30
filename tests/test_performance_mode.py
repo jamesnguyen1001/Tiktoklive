@@ -54,21 +54,12 @@ class TestPerformanceMode(unittest.TestCase):
           assert.strictEqual(p2.loop, true);
 
           // 2. Isolated Main-World VM E2E
-          const src = fs.readFileSync(process.argv[1], 'utf8');
+          const src = require(process.argv[1]).readFullHookSource();
           assert(src.includes('MANUALLY_CONTROL_CANVAS_PREVIEW_OFF'), 'Missing preview off PubSub topic');
           assert(src.includes('MANUALLY_CONTROL_CANVAS_PREVIEW_ON'), 'Missing preview on PubSub topic');
           assert(src.includes('REMOVE_MARQUEE_SOURCE'), 'Missing REMOVE_MARQUEE_SOURCE command');
 
-          const coreMatch = src.match(/function createCoreModule\(\)\s*\{[\s\S]*?\n\}/);
-          const sIdx = src.indexOf('const mainWorldScript = `');
-          const bodyStart = sIdx + 'const mainWorldScript = `'.length;
-          const bodyEnd = src.lastIndexOf('`;');
-          const mainWorldBody = src.slice(bodyStart, bodyEnd)
-            .replace(/\\`/g, '`')
-            .replace(/\\\$\{/g, '${')
-            .replace(/\\\\/g, '\\')
-            .replace('${createCoreModule.toString()}', () => coreMatch[0])
-            .replace('${HOOK_VERSION}', core.HOOK_VERSION);
+          const mainWorldBody = require(process.argv[1]).buildMainWorldScript();
 
           let canvasPreviewOn = true;
           let isLiveMock = false;
@@ -341,7 +332,7 @@ class TestPerformanceMode(unittest.TestCase):
         );
 
         // Verify Main World uses both helpers
-        const src = fs.readFileSync(process.argv[1], 'utf8');
+        const src = require(process.argv[1]).readFullHookSource();
         assert(src.includes('core.isMutationLikelyOverlay('), 'Main World observer must use isMutationLikelyOverlay');
         assert(src.includes('core.createStateWriteGate('), 'Main World heartbeat must use createStateWriteGate');
 
@@ -423,7 +414,7 @@ class TestPerformanceMode(unittest.TestCase):
           assert(!cancelOrder.includes('start_live_SHOULD_NOT_FIRE'), 'manualStopLive must cancel pending startLiveFn');
 
           // Main-World must wire ensureHiddenImageBeforeStartFn and reqId roundtrip
-          const src = fs.readFileSync(process.argv[1], 'utf8');
+          const src = require(process.argv[1]).readFullHookSource();
           assert(src.includes('ensureHiddenImageBeforeStartFn:'), 'Main World must pass ensureHiddenImageBeforeStartFn');
           assert(src.includes('HIDDEN_IMAGE_SWITCH_FAILED'), 'Preload must notify Main World on hidden image failure');
 

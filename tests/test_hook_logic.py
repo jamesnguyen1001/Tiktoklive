@@ -95,7 +95,7 @@ class TestHookLogic(unittest.TestCase):
         }
 
         // 7. Single-trigger PubSub check: performStartLive / performStopLive must NEVER publish both MAIN_PROCESS and WIN_POPUP
-        const hookSource = require('fs').readFileSync('./hook/auto_restart_hook.js', 'utf8');
+        const hookSource = require('./hook/auto_restart_hook.js').readFullHookSource();
         if (hookSource.includes('WIN_POPUP.START_STREAM') || hookSource.includes('WIN_POPUP.STOP_STREAM')) {
             throw new Error('Hook must not publish both MAIN_PROCESS and WIN_POPUP stream events (causes duplicate Go LIVE calls)');
         }
@@ -212,7 +212,7 @@ class TestHookLogic(unittest.TestCase):
             }
 
             // P1-3: Hook source uses mtimeMs check for config polling and prefers textContent over innerText
-            const src = fs.readFileSync('./hook/auto_restart_hook.js', 'utf8');
+            const src = require('./hook/auto_restart_hook.js').readFullHookSource();
             if (!src.includes('mtimeMs')) {
                 throw new Error('Expected preload config poller to check file mtimeMs before posting SYNC_CONFIG');
             }
@@ -250,7 +250,7 @@ class TestHookLogic(unittest.TestCase):
         }
 
         // Verify Main World tracks & clears fallback timers
-        const src = fs.readFileSync('./hook/auto_restart_hook.js', 'utf8');
+        const src = require('./hook/auto_restart_hook.js').readFullHookSource();
         if (!src.includes('clearActionFallbackTimers')) {
             throw new Error('Expected Main World script to track and clear fallback action timers');
         }
@@ -577,7 +577,7 @@ class TestHookLogic(unittest.TestCase):
         }
 
         // 3. Verify Main World uses service.room.updateGiftAuth(2)
-        const src = fs.readFileSync('./hook/auto_restart_hook.js', 'utf8');
+        const src = require('./hook/auto_restart_hook.js').readFullHookSource();
         if (!src.includes('updateGiftAuth(2)')) {
             throw new Error('Expected hook Main World to call updateGiftAuth(2)');
         }
@@ -623,7 +623,7 @@ class TestHookLogic(unittest.TestCase):
     def test_video_switch_uses_replace_source_and_chat_echoes_to_studio_im(self):
         script = r"""
         const fs = require('fs');
-        const src = fs.readFileSync('./hook/auto_restart_hook.js', 'utf8');
+        const src = require('./hook/auto_restart_hook.js').readFullHookSource();
 
         // 1. Video switch MUST call svc.source.replaceSource(..., { recordHistory: false }) because
         //    TikTok LIVE Studio's MediaVisual.update() ignores payload.file and only replaceSource() reloads MediaSDK.
@@ -701,7 +701,7 @@ class TestHookLogic(unittest.TestCase):
             }
 
             // 4. Verify Main World harvests live comments & supports ADD_MARQUEE_SOURCE
-            const src = fs.readFileSync('./hook/auto_restart_hook.js', 'utf8');
+            const src = require('./hook/auto_restart_hook.js').readFullHookSource();
             if (!src.includes('getRollingOriginMessage')) {
                 throw new Error('Expected hook to harvest live comments via getRollingOriginMessage');
             }
@@ -945,7 +945,7 @@ class TestHookLogic(unittest.TestCase):
             if (titleCalls !== 1) {
                 throw new Error('Expected requestSwitchTitleFn to be called once during cooldown, got ' + titleCalls);
             }
-            const src = fs.readFileSync('./hook/auto_restart_hook.js', 'utf8');
+            const src = require('./hook/auto_restart_hook.js').readFullHookSource();
             if (!src.includes('updateLiveSetting({ title:')) {
                 throw new Error('Expected Main World to call svc.room.updateLiveSetting({ title: ... })');
             }
@@ -980,7 +980,7 @@ class TestHookLogic(unittest.TestCase):
         }
 
         // 2. addOrUpdateMarqueeBrowserSource MUST unhide (toggleVisible) and reload BrowserSource
-        const src = fs.readFileSync('./hook/auto_restart_hook.js', 'utf8');
+        const src = require('./hook/auto_restart_hook.js').readFullHookSource();
         if (!src.includes('toggleVisible') || !src.includes('reloadBrowserWin')) {
             throw new Error('Expected addOrUpdateMarqueeBrowserSource to unhide via toggleVisible and reload via reloadBrowserWin');
         }
@@ -1032,7 +1032,10 @@ class TestHookLogic(unittest.TestCase):
         self.assertEqual(res.returncode, 0, msg=res.stdout + "\n" + res.stderr)
         self.assertIn("V3_HOOK_OK", res.stdout)
 
-        src = hook_js.read_text(encoding="utf-8")
+        src = "\n".join(
+            (hook_js.parent / f).read_text(encoding="utf-8")
+            for f in ("hook_core.js", "main_world.js", "auto_restart_hook.js")
+        )
         for marker in (
             "captcha_window_alert.json",
             "scanDomForCaptcha",
@@ -1051,7 +1054,7 @@ class TestHookLogic(unittest.TestCase):
         const assert = require('assert');
         const fs = require('fs');
         const vm = require('vm');
-        const src = fs.readFileSync(process.argv[1], 'utf8');
+        const src = require(process.argv[1]).readFullHookSource();
 
         // 1. Verify createCoreModule.toString() runs in an isolated VM with NO outer closure (catches ReferenceError: HOOK_VERSION!)
         const coreMatch = src.match(/function createCoreModule\(\)[\s\S]*?\n\}\n/);
@@ -1061,18 +1064,7 @@ class TestHookLogic(unittest.TestCase):
         assert.strictEqual(isolatedCore.HOOK_VERSION, '3.0.0');
 
         // 2. Build the exact mainWorldScript string the same way preload does, and execute it in a fresh isolated VM
-        const sIdx = src.indexOf('const mainWorldScript = `');
-        assert(sIdx !== -1, 'Could not locate mainWorldScript');
-        const bodyStart = sIdx + 'const mainWorldScript = `'.length;
-        const bodyEnd = src.lastIndexOf('`;');
-        assert(bodyEnd > bodyStart, 'Could not locate end of mainWorldScript');
-        let mainWorldBody = src.slice(bodyStart, bodyEnd);
-        mainWorldBody = mainWorldBody
-          .replace(/\\`/g, '`')
-          .replace(/\\\$\{/g, '${')
-          .replace(/\\\\/g, '\\')
-          .replace('${createCoreModule.toString()}', () => coreMatch[0])
-          .replace('${HOOK_VERSION}', isolatedCore.HOOK_VERSION);
+        const mainWorldBody = require(process.argv[1]).buildMainWorldScript();
 
         const posted = [];
         const messageListeners = [];
@@ -1272,7 +1264,7 @@ class TestHookLogic(unittest.TestCase):
         assert(events.some((e) => e.t === 'MANUAL_STOP_LIVE'));
 
         // Verify Main World IPC command handlers exist
-        const src = fs.readFileSync(process.argv[1], 'utf8');
+        const src = require(process.argv[1]).readFullHookSource();
         assert(src.includes("cmd === 'START_LIVE'"), 'Missing START_LIVE command handler');
         assert(src.includes("cmd === 'STOP_LIVE'"), 'Missing STOP_LIVE command handler');
         console.log('MANUAL_START_STOP_LIVE_OK');
@@ -1377,7 +1369,7 @@ class TestHookLogic(unittest.TestCase):
           engine3.manualStopLive();
 
           // 5. Verify Preload & Main World wiring for ENSURE_VIDEO_FOR_LIBRARY exists in hook JS
-          const src = fs.readFileSync(process.argv[1], 'utf8');
+          const src = require(process.argv[1]).readFullHookSource();
           assert(src.includes('ENSURE_VIDEO_FOR_LIBRARY'), 'Missing ENSURE_VIDEO_FOR_LIBRARY IPC message');
           assert(src.includes('ENSURE_VIDEO_RESULT'), 'Missing ENSURE_VIDEO_RESULT IPC response');
           console.log('AUTO_LOAD_VIDEO_BEFORE_LIVE_OK');
@@ -1496,20 +1488,11 @@ class TestHookLogic(unittest.TestCase):
 
           // 4. Isolated Main-World VM E2E: WIN_MAIN boots in LAUNCH mode -> START_LIVE publishes
           //    'intl.ttls.launch.goLiveButtonClick', waits for MAIN + main-start-live-button, then publishes MAIN_PROCESS.START_STREAM!
-          const src = fs.readFileSync(process.argv[1], 'utf8');
+          const src = require(process.argv[1]).readFullHookSource();
           assert(src.includes('intl.ttls.launch.goLiveButtonClick'), 'Hook must publish TikTok launch signal');
           assert(src.includes('mainPageMode'), 'Hook must check svc.app.mainPageMode');
 
-          const coreMatch = src.match(/function createCoreModule\(\)\s*\{[\s\S]*?\n\}/);
-          const sIdx = src.indexOf('const mainWorldScript = `');
-          const bodyStart = sIdx + 'const mainWorldScript = `'.length;
-          const bodyEnd = src.lastIndexOf('`;');
-          const mainWorldBody = src.slice(bodyStart, bodyEnd)
-            .replace(/\\`/g, '`')
-            .replace(/\\\$\{/g, '${')
-            .replace(/\\\\/g, '\\')
-            .replace('${createCoreModule.toString()}', () => coreMatch[0])
-            .replace('${HOOK_VERSION}', core.HOOK_VERSION);
+          const mainWorldBody = require(process.argv[1]).buildMainWorldScript();
 
           let pageMode = 'LAUNCH';
           let mainStartBtnMounted = false;
@@ -1698,19 +1681,10 @@ class TestHookLogic(unittest.TestCase):
           //    - SWITCH_VIDEO with total_count=3 sets loop: false & replayAtStartLive: true
           //    - SWITCH_VIDEO with total_count=1 sets loop: true & replayAtStartLive: true
           //    - FAV_PLAY_EOF for target vid_1 while LIVE posts REQUEST_NEXT_VIDEO (and ignores other source ids!)
-          const src = fs.readFileSync(process.argv[1], 'utf8');
+          const src = require(process.argv[1]).readFullHookSource();
           assert(src.includes('FAV_PLAY_EOF'), 'Hook must subscribe to FAV_PLAY_EOF');
 
-          const coreMatch = src.match(/function createCoreModule\(\)\s*\{[\s\S]*?\n\}/);
-          const sIdx = src.indexOf('const mainWorldScript = `');
-          const bodyStart = sIdx + 'const mainWorldScript = `'.length;
-          const bodyEnd = src.lastIndexOf('`;');
-          const mainWorldBody = src.slice(bodyStart, bodyEnd)
-            .replace(/\\`/g, '`')
-            .replace(/\\\$\{/g, '${')
-            .replace(/\\\\/g, '\\')
-            .replace('${createCoreModule.toString()}', () => coreMatch[0])
-            .replace('${HOOK_VERSION}', core.HOOK_VERSION);
+          const mainWorldBody = require(process.argv[1]).buildMainWorldScript();
 
           const signalHandlers = {};
           const replacedSpecs = [];
@@ -1835,20 +1809,11 @@ class TestHookLogic(unittest.TestCase):
         assert.strictEqual(core.extractViewerCountFromAudiencePayload(null), null);
 
         // 2. Isolated Main-World VM E2E: IMMsg.RoomAudienceCount + service.room.onlineAudienceCount + peak tracking + reset on LIVE end
-        const src = fs.readFileSync(process.argv[1], 'utf8');
+        const src = require(process.argv[1]).readFullHookSource();
         assert(src.includes('IMMsg.RoomAudienceCount'), 'Hook must subscribe to IMMsg.RoomAudienceCount');
         assert(src.includes('onlineAudienceCount'), 'Hook must read service.room.onlineAudienceCount');
 
-        const coreMatch = src.match(/function createCoreModule\(\)\s*\{[\s\S]*?\n\}/);
-        const sIdx = src.indexOf('const mainWorldScript = `');
-        const bodyStart = sIdx + 'const mainWorldScript = `'.length;
-        const bodyEnd = src.lastIndexOf('`;');
-        const mainWorldBody = src.slice(bodyStart, bodyEnd)
-          .replace(/\\`/g, '`')
-          .replace(/\\\$\{/g, '${')
-          .replace(/\\\\/g, '\\')
-          .replace('${createCoreModule.toString()}', () => coreMatch[0])
-          .replace('${HOOK_VERSION}', core.HOOK_VERSION);
+          const mainWorldBody = require(process.argv[1]).buildMainWorldScript();
 
         const signalHandlers = {};
         const posted = [];
@@ -2009,20 +1974,11 @@ class TestHookLogic(unittest.TestCase):
           // 3. Isolated Main-World VM E2E:
           //    Case A: Scene has NO Image source -> addSource -> fullScreenSource('cover') -> toggleVisible(false)
           //    Case B: Scene ALREADY has Image source -> replaceSource -> fullScreenSource('cover') -> toggleVisible(false)
-          const src = fs.readFileSync(process.argv[1], 'utf8');
+          const src = require(process.argv[1]).readFullHookSource();
           assert(src.includes('APPLY_HIDDEN_IMAGE'), 'Missing APPLY_HIDDEN_IMAGE command handler');
           assert(src.includes('fullScreenSource'), 'Missing fullScreenSource call');
 
-          const coreMatch = src.match(/function createCoreModule\(\)\s*\{[\s\S]*?\n\}/);
-          const sIdx = src.indexOf('const mainWorldScript = `');
-          const bodyStart = sIdx + 'const mainWorldScript = `'.length;
-          const bodyEnd = src.lastIndexOf('`;');
-          const mainWorldBody = src.slice(bodyStart, bodyEnd)
-            .replace(/\\`/g, '`')
-            .replace(/\\\$\{/g, '${')
-            .replace(/\\\\/g, '\\')
-            .replace('${createCoreModule.toString()}', () => coreMatch[0])
-            .replace('${HOOK_VERSION}', core.HOOK_VERSION);
+          const mainWorldBody = require(process.argv[1]).buildMainWorldScript();
 
           const calls = [];
           const sceneData = {
@@ -2230,19 +2186,10 @@ class TestHookLogic(unittest.TestCase):
           assert.deepStrictEqual(visEvents, ['show', 'hide', 'show', 'hide', 'show', 'hide']);
 
           // 2. Isolated Main-World VM E2E: IMMsg.RoomAudienceCount hits threshold -> toggleVisible(true) -> auto toggleVisible(false)
-          const src = fs.readFileSync(process.argv[1], 'utf8');
+          const src = require(process.argv[1]).readFullHookSource();
           assert(src.includes('TEST_IMAGE_FLASH'), 'Missing TEST_IMAGE_FLASH command handler');
 
-          const coreMatch = src.match(/function createCoreModule\(\)\s*\{[\s\S]*?\n\}/);
-          const sIdx = src.indexOf('const mainWorldScript = `');
-          const bodyStart = sIdx + 'const mainWorldScript = `'.length;
-          const bodyEnd = src.lastIndexOf('`;');
-          const mainWorldBody = src.slice(bodyStart, bodyEnd)
-            .replace(/\\`/g, '`')
-            .replace(/\\\$\{/g, '${')
-            .replace(/\\\\/g, '\\')
-            .replace('${createCoreModule.toString()}', () => coreMatch[0])
-            .replace('${HOOK_VERSION}', core.HOOK_VERSION);
+          const mainWorldBody = require(process.argv[1]).buildMainWorldScript();
 
           const signalHandlers = {};
           const visCalls = [];
@@ -2373,17 +2320,8 @@ class TestHookLogic(unittest.TestCase):
         const core = require(process.argv[1]);
 
         async function runTests() {
-          const src = fs.readFileSync(process.argv[1], 'utf8');
-          const coreMatch = src.match(/function createCoreModule\(\)\s*\{[\s\S]*?\n\}/);
-          const sIdx = src.indexOf('const mainWorldScript = `');
-          const bodyStart = sIdx + 'const mainWorldScript = `'.length;
-          const bodyEnd = src.lastIndexOf('`;');
-          const mainWorldBody = src.slice(bodyStart, bodyEnd)
-            .replace(/\\`/g, '`')
-            .replace(/\\\$\{/g, '${')
-            .replace(/\\\\/g, '\\')
-            .replace('${createCoreModule.toString()}', () => coreMatch[0])
-            .replace('${HOOK_VERSION}', core.HOOK_VERSION);
+          const src = require(process.argv[1]).readFullHookSource();
+          const mainWorldBody = require(process.argv[1]).buildMainWorldScript();
 
           // Simulate real-world TikTok Launch page:
           // - Hidden pinHeader button is always in DOM (width=0, height=0)
@@ -2558,7 +2496,7 @@ class TestHookLogic(unittest.TestCase):
         assert.strictEqual(rViewerLimit.category, 'RESTART', 'punishTypeId=70 ViewerLimit must STILL RESTART');
 
         // 4. Hook keeps floating desktop overlays hidden while raising red GẬY ALL_NR alert (user checks Notification Center)
-        const src = fs.readFileSync(process.argv[1], 'utf8');
+        const src = require(process.argv[1]).readFullHookSource();
         const ovIdx = src.indexOf('const _isFloatingOverlay =');
         assert(ovIdx > 0, 'Missing _isFloatingOverlay block');
         const ovBlock = src.slice(ovIdx, ovIdx + 500);
@@ -2717,7 +2655,7 @@ class TestHookLogic(unittest.TestCase):
         eng._clearTimers();
 
         // 6. Layer 2 domScanner onRestart must check engine.triggerRestriction(...) BEFORE calling closeAnyBlockingDialogs()
-        const src = fs.readFileSync(process.argv[1], 'utf8');
+        const src = require(process.argv[1]).readFullHookSource();
         const domIdx = src.indexOf('domScanner = core.createDomViolationScanner(');
         assert(domIdx > 0, 'Missing domScanner initialization');
         const domBlock = src.slice(domIdx, domIdx + 650);
@@ -2738,6 +2676,136 @@ class TestHookLogic(unittest.TestCase):
         )
         self.assertEqual(res.returncode, 0, msg=res.stdout + "\n" + res.stderr)
         self.assertIn("EARLY_15S_VS_MID_SESSION_ALL_NR_OK", res.stdout)
+
+    def test_command_queue_events_rotation_and_launch_page_video_guard(self):
+        """Fixes #1, #4, #5 in hook/auto_restart_hook.js:
+        - #1: Skip auto ensureVideoLoadedForLibrary(false) on Launch/Home page & rollback video_state on switch failure.
+        - #4: Extract FIFO queue from commands.json (with legacy single-cmd fallback) & atomic renameSync claim.
+        - #5: Trim events.jsonl in JS preload when exceeding 256KB (keep last 400 lines).
+        """
+        hook_js = Path(__file__).resolve().parent.parent / "hook" / "auto_restart_hook.js"
+        script = r"""
+        const assert = require('assert');
+        const fs = require('fs');
+        const core = require(process.argv[1]);
+
+        // #4: extractCommandsFromDoc handles legacy single command AND queued multi-commands
+        assert.strictEqual(typeof core.extractCommandsFromDoc, 'function', 'Expected extractCommandsFromDoc export');
+        const single = core.extractCommandsFromDoc({ cmd: 'START_LIVE', ts: 1 });
+        assert.deepStrictEqual(single.map((c) => c.cmd), ['START_LIVE']);
+        const queued = core.extractCommandsFromDoc({
+          cmd: 'START_LIVE',
+          ts: 2,
+          queue: [
+            { cmd: 'SWITCH_VIDEO', video_path: 'a.mp4', ts: 1 },
+            { cmd: 'START_LIVE', ts: 2 }
+          ]
+        });
+        assert.deepStrictEqual(queued.map((c) => c.cmd), ['SWITCH_VIDEO', 'START_LIVE']);
+        assert.strictEqual(queued[0].video_path, 'a.mp4');
+        assert.deepStrictEqual(core.extractCommandsFromDoc(null), []);
+
+        // #5: trimJsonlText keeps exact last N non-empty lines with trailing newline
+        assert.strictEqual(typeof core.trimJsonlText, 'function', 'Expected trimJsonlText export');
+        const lines500 = Array.from({ length: 500 }, (_, i) => JSON.stringify({ i })).join('\n') + '\n';
+        const trimmed = core.trimJsonlText(lines500, 400);
+        const kept = trimmed.trim().split('\n');
+        assert.strictEqual(kept.length, 400);
+        assert.strictEqual(JSON.parse(kept[0]).i, 100);
+        assert.strictEqual(JSON.parse(kept[399]).i, 499);
+
+        // Source-level wiring verification for #1, #4, #5
+        const src = require(process.argv[1]).readFullHookSource();
+        assert(src.includes('isMainStudioCanvasReady'), 'Fix #1: Missing isMainStudioCanvasReady guard');
+        assert(src.includes('VIDEO_SWITCH_ROLLBACK'), 'Fix #1: Missing VIDEO_SWITCH_ROLLBACK on failed replaceSource');
+        assert(src.includes('extractCommandsFromDoc'), 'Fix #4: Preload must dispatch via extractCommandsFromDoc');
+        assert(src.includes('commands.claiming.'), 'Fix #4: Preload must atomically claim commands.json via renameSync');
+        assert(src.includes('trimJsonlText'), 'Fix #5: appendEventLogSync must rotate events.jsonl via trimJsonlText');
+
+        console.log('FIXES_1_4_5_HOOK_OK');
+        """
+        res = subprocess.run(
+            ["node", "-e", script, str(hook_js)],
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            check=False,
+        )
+        self.assertEqual(res.returncode, 0, msg=res.stdout + "\n" + res.stderr)
+        self.assertIn("FIXES_1_4_5_HOOK_OK", res.stdout)
+
+    def test_detect_profile_session_leak_blocks_relaunch_without_user_data_dir(self):
+        """Fix: When TikTok's auto-updater relaunches a clone profile without --user-data-dir
+        (falling back to Studio Goc's %APPDATA%), hook must detect the leak, alert via
+        relaunch_leak_alert.json, and refuse to boot into the clone's IPC."""
+        hook_js = Path(__file__).resolve().parent.parent / "hook" / "auto_restart_hook.js"
+        script = r"""
+        const assert = require('assert');
+        const fs = require('fs');
+        const core = require(process.argv[1]);
+
+        assert.strictEqual(typeof core.detectProfileSessionLeak, 'function', 'Expected detectProfileSessionLeak export');
+
+        // 1. Studio Goc (no TT_AUTO_RESTART_PROFILE_ID) -> never leaked
+        const rOrig = core.detectProfileSessionLeak({}, ['C:\\Program Files\\TikTok LIVE Studio\\1.43.2\\TikTok LIVE Studio.exe']);
+        assert.strictEqual(rOrig.leaked, false);
+
+        // 2. Normal clone profile with matching --user-data-dir -> not leaked
+        const udir2 = 'C:\\Users\\pc\\AppData\\Roaming\\TikTokLiveMultiManager\\profiles\\TikTok_Profile_2\\user_data';
+        const env2 = {
+          TT_AUTO_RESTART_PROFILE_ID: '2',
+          TT_AUTO_RESTART_USER_DATA_DIR: udir2,
+          TT_AUTO_RESTART_IPC_DIR: udir2 + '\\auto_restart'
+        };
+        const rOk = core.detectProfileSessionLeak(env2, [
+          'C:\\Program Files\\TikTok LIVE Studio\\1.43.2\\TikTok LIVE Studio TikTok_Profile_2.exe',
+          '--user-data-dir=' + udir2
+        ]);
+        assert.strictEqual(rOk.leaked, false, 'Matching clone --user-data-dir must not be flagged as leaked');
+
+        // 3. Exact 13:21:39 bug: Launcher.exe relaunched 1.43.2 with --update_relaunch and DROPPED --user-data-dir!
+        const rLeaked = core.detectProfileSessionLeak(env2, [
+          'C:\\Program Files\\TikTok LIVE Studio\\1.43.2\\TikTok LIVE Studio.exe',
+          '--update_relaunch',
+          '--update_launch'
+        ]);
+        assert.strictEqual(rLeaked.leaked, true, 'Clone relaunched without --user-data-dir MUST be flagged as leaked!');
+        assert.strictEqual(rLeaked.profileId, 2);
+
+        // 4. Mismatched --user-data-dir (pointing at Studio Goc) -> leaked!
+        const rMismatch = core.detectProfileSessionLeak(env2, [
+          'C:\\Program Files\\TikTok LIVE Studio\\1.43.2\\TikTok LIVE Studio.exe',
+          '--user-data-dir=C:\\Users\\pc\\AppData\\Roaming\\TikTok LIVE Studio'
+        ]);
+        assert.strictEqual(rMismatch.leaked, true, 'Mismatched --user-data-dir MUST be flagged as leaked!');
+
+        // 5. Fallback deriving expected user_data from TT_AUTO_RESTART_IPC_DIR when USER_DATA_DIR env is absent
+        const rDerived = core.detectProfileSessionLeak(
+          { TT_AUTO_RESTART_PROFILE_ID: '2', TT_AUTO_RESTART_IPC_DIR: udir2 + '\\auto_restart' },
+          ['C:\\Program Files\\TikTok LIVE Studio\\1.43.2\\TikTok LIVE Studio.exe', '--update_relaunch']
+        );
+        assert.strictEqual(rDerived.leaked, true);
+
+        // 6. Preload & MultiProfileUI wiring checks
+        const preloadSrc = fs.readFileSync(process.argv[1], 'utf8');
+        assert(preloadSrc.includes('detectProfileSessionLeak'), 'Preload must call detectProfileSessionLeak');
+        assert(preloadSrc.includes('relaunch_leak_alert.json'), 'Preload must write relaunch_leak_alert.json');
+
+        console.log('PROFILE_SESSION_LEAK_GUARD_OK');
+        """
+        res = subprocess.run(
+            ["node", "-e", script, str(hook_js)],
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            check=False,
+        )
+        self.assertEqual(res.returncode, 0, msg=res.stdout + "\n" + res.stderr)
+        self.assertIn("PROFILE_SESSION_LEAK_GUARD_OK", res.stdout)
+
+        mp_src = (Path(__file__).resolve().parent.parent / "core" / "multi_profile_ui.py").read_text(encoding="utf-8")
+        self.assertIn("relaunch_leak_alert.json", mp_src)
+        self.assertIn("kill_leaked_relaunch_processes", mp_src)
 
 
 if __name__ == "__main__":

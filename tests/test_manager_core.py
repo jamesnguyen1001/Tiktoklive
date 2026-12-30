@@ -61,6 +61,54 @@ class TestManagerCore(unittest.TestCase):
             self.assertFalse(check_hook_status(preload))
             self.assertEqual(preload.read_text(encoding="utf-8"), original_code)
 
+    def test_install_hook_skips_unused_ipc_copy_and_syncs_sibling_js_files(self):
+        """Fix #9 & #10: install_hook_to_preload must NOT write unused copy into ipc_dir,
+        and MUST copy/check/clean sibling hook_core.js and main_world.js next to servicePreload.js."""
+        from core.manager_core import is_hook_up_to_date
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            ver_dir = root / "1.43.2" / "resources" / "app" / "electron" / "preload"
+            ver_dir.mkdir(parents=True)
+            preload = ver_dir / "servicePreload.js"
+            preload.write_text('"use strict";', encoding="utf-8")
+
+            hook_dir = root / "hook"
+            hook_dir.mkdir()
+            hook_js = hook_dir / "auto_restart_hook.js"
+            core_js = hook_dir / "hook_core.js"
+            mw_js = hook_dir / "main_world.js"
+            hook_js.write_text("// preload v1", encoding="utf-8")
+            core_js.write_text("// core v1", encoding="utf-8")
+            mw_js.write_text("// main world v1", encoding="utf-8")
+
+            ipc_dir = root / "ipc"
+            ipc_dir.mkdir()
+
+            res = install_hook_to_preload(preload, hook_js, ipc_dir=ipc_dir)
+            self.assertTrue(res["success"])
+            # #9: Must NOT leave an unused duplicate copy in ipc_dir
+            self.assertFalse((ipc_dir / "auto_restart_hook.js").exists())
+            # #10: Sibling JS files copied next to servicePreload.js
+            self.assertTrue((ver_dir / "auto_restart_hook.js").exists())
+            self.assertTrue((ver_dir / "hook_core.js").exists())
+            self.assertTrue((ver_dir / "main_world.js").exists())
+            self.assertTrue(is_hook_up_to_date(preload, hook_js))
+
+            # Updating main_world.js marks hook as out of date until re-installed
+            mw_js.write_text("// main world v2", encoding="utf-8")
+            self.assertFalse(is_hook_up_to_date(preload, hook_js))
+            res2 = install_hook_to_preload(preload, hook_js, ipc_dir=ipc_dir)
+            self.assertTrue(res2["success"])
+            self.assertTrue(is_hook_up_to_date(preload, hook_js))
+
+            # Uninstall cleans up all installed hook JS files
+            unres = uninstall_hook_from_preload(preload)
+            self.assertTrue(unres["success"])
+            self.assertFalse((ver_dir / "auto_restart_hook.js").exists())
+            self.assertFalse((ver_dir / "hook_core.js").exists())
+            self.assertFalse((ver_dir / "main_world.js").exists())
+
     def test_restart_tiktok_studio_returns_dict_with_needs_admin_support(self):
         # Verify restart_tiktok_studio handles non-existent path gracefully and returns structured dict
         res = restart_tiktok_studio(Path("C:/non_existent_path/TikTok LIVE Studio.exe"), dry_run=True)

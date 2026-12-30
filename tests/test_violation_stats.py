@@ -89,7 +89,11 @@ class TestViolationStats(unittest.TestCase):
 
     def test_hook_and_profile_card_wire_violation_stats(self):
         repo = Path(__file__).resolve().parent.parent
-        hook_src = (repo / "hook" / "auto_restart_hook.js").read_text(encoding="utf-8")
+        hook_src = (
+            (repo / "hook" / "hook_core.js").read_text(encoding="utf-8")
+            + "\n"
+            + (repo / "hook" / "main_world.js").read_text(encoding="utf-8")
+        )
         mp_src = (repo / "core" / "multi_profile_ui.py").read_text(encoding="utf-8")
 
         self.assertIn("violation_summary", hook_src)

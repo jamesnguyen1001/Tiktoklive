@@ -284,6 +284,7 @@ class TikTokAutoRestartApp:
             get_global_config=lambda: self.config,
             get_preload_files=lambda: list(self.studio_info.get("preload_files") or []),
             on_save_active_config=self._save_config_from_ui,
+            discover_preloads=self._discover_preloads_for_watcher,
         )
 
         # Prominent per-profile banner at top of Right Pane
@@ -3045,7 +3046,8 @@ class TikTokAutoRestartApp:
 
     def _poll_loop(self):
         try:
-            state = self.watcher.poll_once(self.config, self.studio_info.get("preload_files"))
+            # MultiProfileTabController already polls LogWatcher & Auto-Rehook for all profiles on a background thread.
+            state = safe_read_json(self.ipc_dir / "state.json", default={})
             status = state.get("status", "IDLE")
             label_text, color = STATUS_LABELS_VI.get(status, (f"Trạng thái: {status}", "#00f2ea"))
             reason = state.get("last_violation_reason", "")

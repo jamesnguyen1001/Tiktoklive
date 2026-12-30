@@ -570,8 +570,17 @@ def apply_zip_update(zip_bytes: bytes, target_dir: Path) -> dict[str, Any]:
             "skipped_unsafe": skipped_unsafe,
         }
 
-    hook_path = target_root / "hook" / "auto_restart_hook.js"
-    old_hook_hash = _sha256_file(hook_path)
+    def _hook_bundle_hash(root_dir: Path) -> str:
+        h = hashlib.sha256()
+        hd = root_dir / "hook"
+        if hd.is_dir():
+            for fp in sorted(hd.glob("*.js")):
+                if fp.is_file():
+                    h.update(fp.name.encode("utf-8"))
+                    h.update(fp.read_bytes())
+        return h.hexdigest()
+
+    old_hook_hash = _hook_bundle_hash(target_root)
 
     # Backup existing files before overwriting
     if backup_root.exists():
@@ -588,7 +597,7 @@ def apply_zip_update(zip_bytes: bytes, target_dir: Path) -> dict[str, Any]:
         _atomic_write_bytes(dest, content)
         updated_files.append(rel)
 
-    new_hook_hash = _sha256_file(hook_path)
+    new_hook_hash = _hook_bundle_hash(target_root)
     hook_changed = bool(new_hook_hash and new_hook_hash != old_hook_hash)
 
     new_info = read_local_version(target_root)

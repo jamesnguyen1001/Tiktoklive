@@ -345,7 +345,7 @@ class TestFleetOps(unittest.TestCase):
           );
 
           // 5. Hook source wires SET_HIDDEN_IMAGE_VISIBLE and hidden_image_visible
-          const src = fs.readFileSync(process.argv[1], 'utf8');
+          const src = core.readFullHookSource();
           assert(src.includes('SET_HIDDEN_IMAGE_VISIBLE'), 'Missing SET_HIDDEN_IMAGE_VISIBLE command handler');
           assert(src.includes('hidden_image_visible'), 'Missing hidden_image_visible in state snapshot');
 

@@ -64,6 +64,81 @@ def _is_studio_proc_name(name: str) -> bool:
     )
 
 
+def ensure_isolated_appdata_bridge(profile_dir: Path, user_data_dir: Path) -> Path | None:
+    """Create <profile_dir>/appdata_bridge/TikTok LIVE Studio junction -> <user_data_dir>.
+
+    Ensures any Node/JS helper reading process.env.APPDATA stays inside the clone's own user_data.
+    Uses NTFS Directory Junction (mklink /J) on Windows — requires zero Admin privileges.
+    """
+    p_dir = Path(profile_dir)
+    u_dir = Path(user_data_dir)
+    u_dir.mkdir(parents=True, exist_ok=True)
+    bridge_root = p_dir / "appdata_bridge"
+    bridge_root.mkdir(parents=True, exist_ok=True)
+    link_path = bridge_root / "TikTok LIVE Studio"
+
+    want_real = _norm(os.path.realpath(str(u_dir)))
+    if link_path.exists() or os.path.lexists(str(link_path)):
+        try:
+            cur_real = _norm(os.path.realpath(str(link_path)))
+            if cur_real == want_real:
+                return bridge_root
+            # Stale junction/symlink pointing elsewhere: remove ONLY the link entry (never rmtree!)
+            os.rmdir(str(link_path))
+        except OSError:
+            return None
+
+    try:
+        if os.name == "nt":
+            res = subprocess.run(
+                ["cmd", "/c", "mklink", "/J", str(link_path), str(u_dir)],
+                capture_output=True,
+                text=True,
+                timeout=5,
+                creationflags=_CREATE_NO_WINDOW,
+            )
+            if res.returncode == 0 and link_path.exists():
+                return bridge_root
+            return None
+        os.symlink(str(u_dir), str(link_path), target_is_directory=True)
+        return bridge_root
+    except OSError:
+        return None
+
+
+def remove_isolated_appdata_bridge(profile_dir: Path) -> None:
+    """Safely unlink the junction entry before deleting/wiping a profile directory."""
+    bridge_root = Path(profile_dir) / "appdata_bridge"
+    link_path = bridge_root / "TikTok LIVE Studio"
+    try:
+        if os.path.lexists(str(link_path)):
+            os.rmdir(str(link_path))
+    except OSError:
+        pass
+    try:
+        if bridge_root.exists():
+            os.rmdir(str(bridge_root))
+    except OSError:
+        pass
+
+
+def is_leaked_update_relaunch_process(name_lower: str, cmdline_lower: str) -> bool:
+    """True ONLY for a TikTok LIVE Studio.exe spawned by TikTok's auto-updater
+    (--update_relaunch / --update_launch) that dropped --user-data-dir."""
+    nl = (name_lower or "").strip().lower()
+    cl = (cmdline_lower or "").lower()
+    if nl != "tiktok live studio.exe":
+        return False
+    has_relaunch_flag = ("--update_relaunch" in cl) or ("--update_launch" in cl)
+    has_udir = "--user-data-dir" in cl
+    return has_relaunch_flag and not has_udir
+
+
+def kill_leaked_relaunch_processes() -> int:
+    """Terminate only stray auto-update relaunch processes that dropped --user-data-dir."""
+    return kill_processes(lambda name_l, cmd_l, _exe_l: is_leaked_update_relaunch_process(name_l, cmd_l))
+
+
 def _list_studio_processes() -> list[dict[str, Any]]:
     """Single-pass query returning [{pid, name, cmdline, exe, working_set_bytes}] for all TikTok LIVE Studio processes."""
     if os.name != "nt":
@@ -351,13 +426,18 @@ class CloneManager:
     def _prepare_launch_exe(self, prof: StudioProfile) -> tuple[Path | None, bool]:
         """Create per-profile cloned exe next to TikTok LIVE Studio.exe.
 
-        Returns (exe_path, needs_admin). Never silently falls back to original exe
-        when write permission is denied, avoiding Electron single-instance collision.
+        Returns (exe_path, needs_admin). NEVER falls back to original TikTok LIVE Studio.exe
+        on any error, preventing Electron single-instance collision and Studio Gốc session leaks.
         """
         orig = Path(self.exe_path)
         cloned = orig.parent / prof.cloned_exe_name
         try:
-            if not cloned.exists() or cloned.stat().st_size != orig.stat().st_size:
+            orig_st = orig.stat()
+            needs_copy = not cloned.exists()
+            if not needs_copy:
+                cl_st = cloned.stat()
+                needs_copy = (cl_st.st_size != orig_st.st_size) or (cl_st.st_mtime_ns != orig_st.st_mtime_ns)
+            if needs_copy:
                 shutil.copy2(orig, cloned)
             return cloned, False
         except PermissionError:
@@ -365,7 +445,7 @@ class CloneManager:
         except OSError as exc:
             if getattr(exc, "winerror", None) == 5 or "denied" in str(exc).lower():
                 return None, True
-            return orig, False
+            return None, False
 
     def _ensure_free_port(self, prof: StudioProfile) -> int:
         if _port_free(prof.port):
@@ -417,11 +497,17 @@ class CloneManager:
             return False, f"Profile '{prof.name}' đang chạy."
 
         launch_exe, needs_admin = self._prepare_launch_exe(prof)
-        if needs_admin or launch_exe is None:
+        if needs_admin:
             return (
                 False,
                 f"Cần quyền Administrator để tạo bản sao Profile '{prof.name}' trong Program Files. "
                 "Hãy bấm nút '🛡 Chạy Admin' trên góc phải rồi thử lại.",
+            )
+        if launch_exe is None:
+            return (
+                False,
+                f"Không thể cập nhật bản sao file chạy của '{prof.name}' (file có thể đang bị khóa bởi tiến trình cũ). "
+                "Hãy bấm 'Đóng App' rồi mở lại.",
             )
 
         port = self._ensure_free_port(prof)
@@ -437,8 +523,12 @@ class CloneManager:
 
         env = os.environ.copy()
         env["TT_AUTO_RESTART_IPC_DIR"] = str(prof.ipc_dir)
+        env["TT_AUTO_RESTART_USER_DATA_DIR"] = str(prof.user_data_dir)
         env["TT_AUTO_RESTART_PROFILE_NAME"] = prof.name
         env["TT_AUTO_RESTART_PROFILE_ID"] = str(prof.id)
+        bridge = ensure_isolated_appdata_bridge(prof.profile_dir, prof.user_data_dir)
+        if bridge is not None:
+            env["APPDATA"] = str(bridge)
 
         try:
             proc = subprocess.Popen(
@@ -515,6 +605,7 @@ class CloneManager:
             return False, f"Không tìm thấy Profile #{p_id}."
         self.stop_profile(p_id)
         time.sleep(0.5)
+        remove_isolated_appdata_bridge(prof.profile_dir)
         ok = force_remove(prof.user_data_dir)
         prof.user_data_dir.mkdir(parents=True, exist_ok=True)
         if ok:
@@ -534,6 +625,7 @@ class CloneManager:
             except OSError:
                 pass
         if remove_data:
+            remove_isolated_appdata_bridge(prof.profile_dir)
             force_remove(prof.profile_dir)
         self.profiles = [p for p in self.profiles if p.id != p_id]
         self.save()

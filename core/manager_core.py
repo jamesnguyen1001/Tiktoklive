@@ -17,6 +17,7 @@ except ImportError:
 
 HOOK_MARKER_START = "/* === TIKTOK_AUTO_RESTART_HOOK_START === */"
 HOOK_MARKER_END = "/* === TIKTOK_AUTO_RESTART_HOOK_END === */"
+HOOK_SIBLING_FILES = ("hook_core.js", "main_world.js")
 
 
 def default_config() -> dict[str, Any]:
@@ -394,15 +395,14 @@ def install_hook_to_preload(
         if not bak_path.exists():
             bak_path.write_text(clean_original, encoding="utf-8")
 
-        # Also copy auto_restart_hook.js into the preload folder AND into %APPDATA%\TikTok LIVE Studio\auto_restart\
+        # Copy auto_restart_hook.js and any sibling hook modules next to servicePreload.js (__dirname)
         target_local_hook = preload_path.parent / "auto_restart_hook.js"
         hook_code = hook_js_path.read_text(encoding="utf-8")
         target_local_hook.write_text(hook_code, encoding="utf-8")
-
-        if ipc_dir:
-            ipc_hook = Path(ipc_dir) / "auto_restart_hook.js"
-            ipc_hook.parent.mkdir(parents=True, exist_ok=True)
-            ipc_hook.write_text(hook_code, encoding="utf-8")
+        for sib_name in HOOK_SIBLING_FILES:
+            sib_src = hook_js_path.parent / sib_name
+            if sib_src.exists() and sib_src.is_file():
+                (preload_path.parent / sib_name).write_text(sib_src.read_text(encoding="utf-8"), encoding="utf-8")
 
         bootstrap_snippet = (
             f"\n{HOOK_MARKER_START}\n"
@@ -435,11 +435,13 @@ def uninstall_hook_from_preload(preload_path: Path) -> dict[str, Any]:
             current = preload_path.read_text(encoding="utf-8")
             preload_path.write_text(strip_existing_hook(current), encoding="utf-8")
 
-        if local_hook.exists():
-            try:
-                local_hook.unlink()
-            except OSError:
-                pass
+        for fname in ("auto_restart_hook.js", *HOOK_SIBLING_FILES):
+            f_path = preload_path.parent / fname
+            if f_path.exists():
+                try:
+                    f_path.unlink()
+                except OSError:
+                    pass
         return {"success": True, "preload_path": str(preload_path), "needs_admin": False}
     except PermissionError as e:
         return {"success": False, "error": f"Thiếu quyền Administrator (UAC): {e}", "needs_admin": True}
@@ -551,18 +553,25 @@ def get_hook_version(js_path: Path) -> str:
 
 
 def is_hook_up_to_date(preload_path: Path, hook_js_path: Path) -> bool:
-    """Check whether preload has the hook marker AND its sibling auto_restart_hook.js matches hook_js_path."""
+    """Check whether preload has the hook marker AND its installed hook JS files match hook_js_path."""
     pr = Path(preload_path)
     src = Path(hook_js_path)
     if not check_hook_status(pr) or not src.exists():
         return False
-    installed = pr.parent / "auto_restart_hook.js"
-    if not installed.exists():
-        return False
+    files_to_check = [(src, pr.parent / "auto_restart_hook.js")]
+    for sib_name in HOOK_SIBLING_FILES:
+        sib_src = src.parent / sib_name
+        if sib_src.exists() and sib_src.is_file():
+            files_to_check.append((sib_src, pr.parent / sib_name))
     try:
-        return installed.read_text(encoding="utf-8", errors="ignore") == src.read_text(
-            encoding="utf-8", errors="ignore"
-        )
+        for src_file, inst_file in files_to_check:
+            if not inst_file.exists():
+                return False
+            if inst_file.read_text(encoding="utf-8", errors="ignore") != src_file.read_text(
+                encoding="utf-8", errors="ignore"
+            ):
+                return False
+        return True
     except OSError:
         return False
 
